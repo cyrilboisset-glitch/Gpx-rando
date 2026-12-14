@@ -1,0 +1,356 @@
+// Client BRouter + génération d'itinéraires (boucle, aller-retour, A → B).
+// Le client est injectable (fetch / client factice) pour les tests.
+import {
+  ascentDescent,
+  destination,
+  distance,
+  estimateDuration,
+  inZone,
+  outsideFraction,
+  rayExit,
+} from './geo.js';
+
+export const DEFAULT_BROUTER_URL = 'https://brouter.de/brouter';
+
+// Profils tentés dans l'ordre (le serveur public n'a pas forcément tous les profils).
+// Étape 2 : remplacé par un profil « rando calme » personnalisé.
+export const DEFAULT_PROFILES = ['hiking-mountain', 'hiking-beta', 'trekking'];
+
+// Facteur de détour moyen d'un tracé à pied par rapport à la ligne droite.
+const DETOUR = 1.3;
+
+export class RouteError extends Error {
+  constructor(message, { status = 0, code = 'unknown' } = {}) {
+    super(message);
+    this.name = 'RouteError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Traduit un message d'erreur BRouter en français. */
+export function explainError(err) {
+  if (!(err instanceof RouteError)) return err.message || String(err);
+  switch (err.code) {
+    case 'island':
+      return 'Point inaccessible à pied (zone isolée du réseau de chemins). Déplace le point.';
+    case 'nodata':
+      return 'Pas de données de routage pour cette région sur le serveur BRouter.';
+    case 'noprofile':
+      return 'Profil de routage introuvable sur le serveur BRouter.';
+    case 'network':
+      return 'Serveur de routage injoignable. Vérifie ta connexion.';
+    case 'busy':
+      return 'Serveur de routage saturé, réessaie dans un instant.';
+    case 'timeout':
+      return 'Le serveur de routage a mis trop de temps (relief difficile ou serveur chargé). Réessaie, ou réduis la distance.';
+    case 'noroute':
+      return 'Aucun itinéraire trouvé entre ces points.';
+    default:
+      return `Erreur de routage : ${err.message}`;
+  }
+}
+
+function classify(status, text) {
+  const t = text.toLowerCase();
+  if (t.includes('island')) return 'island';
+  if (t.includes('watchdog') || t.includes('timeout') || t.includes('timed out')) return 'timeout';
+  if (t.includes('datafile') || t.includes('.rd5') || (t.includes('not found') && t.includes('data')))
+    return 'nodata';
+  if (t.includes('profile')) return 'noprofile';
+  if (status === 429 || status === 503) return 'busy';
+  if (t.includes('no route') || t.includes('not found')) return 'noroute';
+  return 'unknown';
+}
+
+/**
+ * Crée un client BRouter.
+ * route(waypoints, alt) → { coords:[{lat,lon,ele}], distance(m), ascent, descent }
+ */
+export function createBRouterClient({
+  baseUrl = DEFAULT_BROUTER_URL,
+  profiles = DEFAULT_PROFILES,
+  fetchImpl = (...a) => fetch(...a),
+  signal,
+  retries = 2,
+  retryDelay = 1500,
+} = {}) {
+  let profileIdx = 0;
+  const sleep = (ms) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(resolve, ms);
+      if (signal) {
+        signal.addEventListener('abort', () => {
+          clearTimeout(t);
+          reject(Object.assign(new Error('abort'), { name: 'AbortError' }));
+        }, { once: true });
+      }
+    });
+
+  // Le serveur public tue parfois une requête (watchdog) ou sature : on relance après une pause.
+  async function withRetry(waypoints, alt, profile) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await once(waypoints, alt, profile);
+      } catch (e) {
+        const transient = e instanceof RouteError && (e.code === 'timeout' || e.code === 'busy');
+        if (!transient || attempt >= retries) throw e;
+        await sleep(retryDelay * (attempt + 1));
+      }
+    }
+  }
+
+  async function once(waypoints, alt, profile) {
+    const lonlats = waypoints.map((p) => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join('|');
+    const url = `${baseUrl}?lonlats=${lonlats}&profile=${encodeURIComponent(profile)}&alternativeidx=${alt}&format=geojson`;
+    let res;
+    try {
+      res = await fetchImpl(url, { signal });
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      throw new RouteError('réseau', { code: 'network' });
+    }
+    if (!res.ok) {
+      const text = (await res.text().catch(() => '')).slice(0, 300);
+      throw new RouteError(text || `HTTP ${res.status}`, {
+        status: res.status,
+        code: classify(res.status, text),
+      });
+    }
+    const json = await res.json();
+    const feat = json.features && json.features[0];
+    if (!feat || !feat.geometry) throw new RouteError('réponse vide', { code: 'noroute' });
+    const coords = feat.geometry.coordinates.map((c) => ({
+      lon: c[0],
+      lat: c[1],
+      ele: c.length > 2 ? Number(c[2]) : undefined,
+    }));
+    return coords;
+  }
+
+  return {
+    get profile() {
+      return profiles[Math.min(profileIdx, profiles.length - 1)];
+    },
+    async route(waypoints, alt = 0) {
+      let lastErr;
+      for (;;) {
+        const idx = profileIdx;
+        if (idx >= profiles.length) throw lastErr || new RouteError('aucun profil', { code: 'noprofile' });
+        try {
+          const coords = await withRetry(waypoints, alt, profiles[idx]);
+          const { ascent, descent } = ascentDescent(coords);
+          return { coords, distance: lengthOf(coords), ascent, descent };
+        } catch (e) {
+          lastErr = e;
+          // Profil inconnu : on passe au suivant (une seule fois même si plusieurs requêtes
+          // en parallèle ont échoué). Toute autre erreur est remontée.
+          if (!(e instanceof RouteError && e.code === 'noprofile')) throw e;
+          if (profileIdx === idx) profileIdx = idx + 1;
+        }
+      }
+    },
+  };
+}
+
+function lengthOf(coords) {
+  let t = 0;
+  for (let i = 1; i < coords.length; i++) t += distance(coords[i - 1], coords[i]);
+  return t;
+}
+
+// ---------------------------------------------------------------- Générateurs
+
+const wrap360 = (a) => ((a % 360) + 360) % 360;
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+
+/** Ramène un point dans la zone en le rapprochant du départ. */
+function pullIntoZone(zone, start, p) {
+  let q = p;
+  for (let i = 0; i < 12 && !inZone(zone, q); i++) {
+    q = { lat: start.lat + (q.lat - start.lat) * 0.85, lon: start.lon + (q.lon - start.lon) * 0.85 };
+  }
+  return q;
+}
+
+/** Waypoints d'une boucle : cercle de diamètre `diam` passant par le départ. */
+export function loopWaypoints(start, brg, diam, wobble = [0, 0, 0]) {
+  const r = diam / 2;
+  const centre = destination(start, brg, r);
+  const a0 = wrap360(brg + 180); // direction centre → départ
+  return [100, 180, 260].map((off, i) => destination(centre, wrap360(a0 + off), r * (1 + wobble[i])));
+}
+
+/**
+ * Une boucle dans la direction `brg` : ajuste itérativement le diamètre pour viser
+ * la distance cible tout en restant dans la zone.
+ * Retourne { coords, distance, ascent, descent, waypoints } ou null.
+ */
+export async function buildLoop(client, { start, zone, target, brg, rng = Math.random, tolerance = 0.12 }) {
+  const wobble = [0, 1, 2].map(() => (rng() - 0.5) * 0.24);
+  const room = rayExit(zone, start, brg);
+  const cap = room * 0.85;
+  let diam = Math.min(target / (Math.PI * DETOUR), cap);
+  if (diam < 300) return null;
+
+  let best = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const wps = loopWaypoints(start, brg, diam, wobble).map((p) => pullIntoZone(zone, start, p));
+    const r = await client.route([start, ...wps, start]);
+    // Le tracé réel peut déborder légèrement de la zone (tolérance de 150 m).
+    const out = outsideFraction(zone, r.coords, 150);
+    if (out > 0.02) {
+      diam *= 0.8;
+      continue;
+    }
+    const rel = Math.abs(r.distance - target) / target;
+    if (!best || rel < best.rel) best = { ...r, waypoints: wps, rel };
+    if (rel <= tolerance) break;
+    diam = Math.min(diam * clamp(target / r.distance, 0.6, 1.6), cap);
+  }
+  return best;
+}
+
+/** Un aller-retour dans la direction `brg`. */
+export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.12 }) {
+  const half = target / 2;
+  const room = rayExit(zone, start, brg);
+  const cap = room * 0.92;
+  let d = Math.min(half / DETOUR, cap);
+  if (d < 200) return null;
+
+  let best = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const turn = destination(start, brg, d);
+    const r = await client.route([start, turn]);
+    const out = outsideFraction(zone, r.coords, 150);
+    if (out > 0.02) {
+      d *= 0.8;
+      continue;
+    }
+    const rel = Math.abs(r.distance - half) / half;
+    if (!best || rel < best.rel) best = { ...r, turn: r.coords[r.coords.length - 1], rel };
+    if (rel <= tolerance) break;
+    d = Math.min(d * clamp(half / r.distance, 0.6, 1.6), cap);
+  }
+  if (!best) return null;
+  const back = best.coords.slice(0, -1).reverse();
+  const coords = best.coords.concat(back);
+  const { ascent, descent } = ascentDescent(coords);
+  return {
+    coords,
+    distance: best.distance * 2,
+    ascent,
+    descent,
+    waypoints: [best.turn],
+  };
+}
+
+/**
+ * Génère `count` variantes. Chaque variante est :
+ * { id, type, coords, distance, ascent, descent, duration, waypoints[], flags[] }
+ */
+export async function generateRoutes(client, opts) {
+  const {
+    type,
+    start,
+    end,
+    zone,
+    distMin,
+    distMax,
+    ascMin = 0,
+    ascMax = Infinity,
+    level = 'moyen',
+    count = 4,
+    concurrency = 2,
+    rng = Math.random,
+    onProgress = () => {},
+    signal,
+  } = opts;
+  const target = ((distMin + distMax) / 2) * 1000;
+  const results = [];
+  const errors = [];
+
+  const push = (r, extra = {}) => {
+    const v = {
+      id: results.length + 1,
+      type,
+      coords: r.coords,
+      distance: r.distance,
+      ascent: r.ascent,
+      descent: r.descent,
+      duration: estimateDuration(r.distance, r.ascent, level),
+      waypoints: r.waypoints || [],
+      flags: [],
+      ...extra,
+    };
+    const km = v.distance / 1000;
+    // En A → B la distance est dictée par les deux points : seule la boucle / l'aller-retour la vise.
+    if (type !== 'ab' && km < distMin * 0.9) v.flags.push(`Plus court que prévu (${km.toFixed(1).replace('.', ',')} km)`);
+    if (type !== 'ab' && km > distMax * 1.1) v.flags.push(`Plus long que prévu (${km.toFixed(1).replace('.', ',')} km)`);
+    if (v.ascent < ascMin) v.flags.push(`D+ sous le minimum (${v.ascent} m)`);
+    if (v.ascent > ascMax) v.flags.push(`D+ au-dessus du maximum (${v.ascent} m)`);
+    results.push(v);
+    return v;
+  };
+
+  if (type === 'ab') {
+    // Alternatives BRouter : alternativeidx 0, 1, 2…
+    for (let alt = 0; alt < count; alt++) {
+      if (signal && signal.aborted) break;
+      onProgress({ done: alt, total: count });
+      try {
+        const r = await client.route([start, end], alt);
+        const dup = results.some(
+          (v) => Math.abs(v.distance - r.distance) < 30 && v.coords.length === r.coords.length
+        );
+        if (!dup) push(r, { waypoints: [] });
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        // Les alternatives inexistantes renvoient une erreur : on s'arrête là.
+        if (alt === 0) errors.push(e);
+        break;
+      }
+    }
+    onProgress({ done: count, total: count });
+  } else {
+    const build = type === 'out-back' ? buildOutAndBack : buildLoop;
+    const base = rng() * 360;
+    const bearings = Array.from({ length: count }, (_, i) => wrap360(base + (i * 360) / count + (rng() - 0.5) * 30));
+    let next = 0;
+    let finished = 0;
+    let fatal = false;
+    onProgress({ done: 0, total: count });
+    // 2 calculs en parallèle : bon compromis entre rapidité et politesse envers le serveur public.
+    const worker = async () => {
+      while (!fatal && !(signal && signal.aborted)) {
+        const i = next++;
+        if (i >= count) return;
+        try {
+          const r = await build(client, { start, zone, target, brg: bearings[i], rng });
+          if (r) push(r, { bearing: Math.round(bearings[i]) });
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          errors.push(e);
+          // Erreur « de fond » (réseau, profil, données) : inutile d'insister.
+          if (e instanceof RouteError && ['network', 'nodata', 'noprofile'].includes(e.code)) fatal = true;
+        }
+        finished++;
+        onProgress({ done: finished, total: count });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, count) }, worker));
+  }
+
+  return { routes: results, errors };
+}
+
+/** Détermine si la zone est probablement trop petite pour la distance voulue. */
+export function zoneTooSmall(zone, start, target, type) {
+  if (!zone) return false;
+  // Place disponible dans la meilleure direction (le départ peut être près d'un bord).
+  let room = 0;
+  for (let b = 0; b < 360; b += 45) room = Math.max(room, rayExit(zone, start, b));
+  const needed = type === 'out-back' ? target / 2 / DETOUR : target / (Math.PI * DETOUR);
+  return needed > room * 0.85;
+}

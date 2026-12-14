@@ -1,0 +1,51 @@
+# Rando Calme
+
+PWA mobile (Android / Chrome) qui génère des traces GPX de randonnée pédestre, orientée **itinéraires peu fréquentés**.
+Sans serveur payant : tout tourne dans le navigateur, le routage utilise BRouter (OpenStreetMap).
+
+## État d'avancement
+
+| Étape | Contenu | État |
+|---|---|---|
+| 1 | Carte, zone (cercle / rectangle), routage simple (boucle, aller-retour, A → B), profil altimétrique, export / partage GPX | **fait** |
+| 2 | Profil BRouter « rando calme », score de tranquillité, revêtement (dur / stabilisé / terre) | à faire |
+| 3 | Météo le long du tracé, indice de boue, meilleure heure de départ | à faire |
+| 4 | 10–20 variantes, dédoublonnage, filtres et tri, finitions | à faire |
+
+## Utiliser sur le téléphone
+
+L'application est un site statique (aucun build). Il faut la servir en **HTTPS** pour que la géolocalisation,
+l'installation et le mode hors ligne fonctionnent. Le plus simple : GitHub Pages.
+
+1. Sur GitHub : *Settings → Pages → Build and deployment → Deploy from a branch*, choisir la branche et le dossier `/ (root)`.
+2. Ouvrir l'adresse `https://<utilisateur>.github.io/Gpx-rando/` dans Chrome sur le téléphone.
+3. Menu ⋮ → *Installer l'application* (ou *Ajouter à l'écran d'accueil*).
+
+## Tester en local
+
+```bash
+npm test          # tests unitaires (géométrie, GPX, générateurs d'itinéraires)
+npm start         # http://localhost:8080
+```
+
+## Structure
+
+```
+index.html, css/app.css        interface (feuille du bas, gros boutons)
+js/main.js                     orchestration de l'interface
+js/map.js                      carte Leaflet : fonds, marqueurs, zone, tracés
+js/router.js                   client BRouter + générateurs boucle / aller-retour / A → B
+js/geo.js                      distances, zones, dénivelé, durée (Naismith) — sans DOM
+js/gpx.js                      export GPX 1.1
+js/profile.js                  profil altimétrique (canvas)
+sw.js, manifest.webmanifest    PWA (hors ligne pour l'application, pas pour les tuiles)
+vendor/leaflet                 Leaflet 1.9.4 (BSD-2)
+tests/                         tests Node (`node --test`)
+```
+
+## Notes
+
+- Routage : serveur public `https://brouter.de/brouter` (profil `hiking-mountain`, repli `hiking-beta` puis `trekking`).
+  L'adresse est modifiable dans *Réglages* (BRouter auto-hébergé possible).
+- Fonds de carte : OpenTopoMap, OpenStreetMap, Plan IGN (Géoplateforme, sans clé).
+- Les noms de fichiers GPX sont en ASCII ; le partage utilise la feuille de partage Android (repli : téléchargement).

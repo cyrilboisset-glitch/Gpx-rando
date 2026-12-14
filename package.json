@@ -1,0 +1,11 @@
+{
+  "name": "rando-calme",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PWA de génération de traces GPX de randonnée sur itinéraires peu fréquentés",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "start": "node tools/serve.mjs"
+  }
+}

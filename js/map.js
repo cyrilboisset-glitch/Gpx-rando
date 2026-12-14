@@ -1,0 +1,273 @@
+// Carte Leaflet : fonds, marqueurs, zone, tracés. `L` est global (vendor/leaflet).
+import { zoneBounds } from './geo.js';
+
+const L = window.L;
+
+export const BASE_LAYERS = {
+  topo: {
+    label: 'Topo',
+    url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
+    options: {
+      subdomains: 'abc',
+      maxZoom: 17,
+      attribution:
+        '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>, SRTM | © <a href="https://opentopomap.org">OpenTopoMap</a> (CC-BY-SA)',
+    },
+  },
+  osm: {
+    label: 'OSM',
+    url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    options: {
+      maxZoom: 19,
+      attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    },
+  },
+  ign: {
+    label: 'Plan IGN',
+    url:
+      'https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0' +
+      '&LAYER=GEOGRAPHICALGRANDSYSTEMS.PLANIGNV2&STYLE=normal&FORMAT=image/png' +
+      '&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}',
+    options: {
+      maxZoom: 18,
+      attribution: '© <a href="https://geoservices.ign.fr">IGN</a> Plan IGN',
+    },
+  },
+};
+
+// Couleurs des variantes (lisibles sur fond topo)
+export const ROUTE_COLORS = ['#d81b60', '#1e88e5', '#fb8c00', '#8e24aa', '#00897b', '#6d4c41'];
+
+const dot = (cls, label) =>
+  L.divIcon({
+    className: '',
+    html: `<div class="pin ${cls}"><span>${label}</span></div>`,
+    iconSize: [34, 34],
+    iconAnchor: [17, 17],
+  });
+
+export function createMap(el, { layer = 'topo', view = null } = {}) {
+  const map = L.map(el, {
+    zoomControl: false,
+    attributionControl: true,
+    tap: true,
+  });
+  map.attributionControl.setPrefix(false);
+  map.setView(view ? [view.lat, view.lon] : [46.6, 2.4], view ? view.zoom : 6);
+
+  let baseKey = layer in BASE_LAYERS ? layer : 'topo';
+  let base = null;
+  function setBase(key) {
+    if (base) map.removeLayer(base);
+    baseKey = key;
+    const def = BASE_LAYERS[key];
+    base = L.tileLayer(def.url, def.options).addTo(map);
+    base.bringToBack();
+  }
+  setBase(baseKey);
+
+  // Couches
+  const zoneLayer = L.layerGroup().addTo(map);
+  const routeLayer = L.layerGroup().addTo(map);
+  const markerLayer = L.layerGroup().addTo(map);
+  let startMarker = null;
+  let endMarker = null;
+  let cornerMarker = null;
+  let hoverMarker = null;
+  let meMarker = null;
+  let meCircle = null;
+  let routeLines = []; // {id, line, casing}
+  let bottomPad = 0;
+  const fitOpts = (extra = {}) => ({
+    paddingTopLeft: [24, 70],
+    paddingBottomRight: [24, 24 + bottomPad],
+    ...extra,
+  });
+
+  const api = {
+    map,
+    get baseKey() {
+      return baseKey;
+    },
+    cycleBase() {
+      const keys = Object.keys(BASE_LAYERS);
+      const next = keys[(keys.indexOf(baseKey) + 1) % keys.length];
+      setBase(next);
+      return next;
+    },
+    setBase,
+
+    onTap(fn) {
+      map.on('click', (e) => fn({ lat: e.latlng.lat, lon: e.latlng.lng }));
+    },
+    onMoveEnd(fn) {
+      map.on('moveend', () => {
+        const c = map.getCenter();
+        fn({ lat: c.lat, lon: c.lng, zoom: map.getZoom() });
+      });
+    },
+
+    // -------- Départ / arrivée
+    setStart(p, onDrag) {
+      if (startMarker) markerLayer.removeLayer(startMarker);
+      startMarker = null;
+      if (!p) return;
+      startMarker = L.marker([p.lat, p.lon], {
+        icon: dot('start', 'D'),
+        draggable: true,
+        zIndexOffset: 1000,
+        keyboard: false,
+      }).addTo(markerLayer);
+      startMarker.on('dragend', () => {
+        const ll = startMarker.getLatLng();
+        onDrag({ lat: ll.lat, lon: ll.lng });
+      });
+    },
+    setEnd(p, onDrag) {
+      if (endMarker) markerLayer.removeLayer(endMarker);
+      endMarker = null;
+      if (!p) return;
+      endMarker = L.marker([p.lat, p.lon], {
+        icon: dot('end', 'A'),
+        draggable: true,
+        zIndexOffset: 900,
+        keyboard: false,
+      }).addTo(markerLayer);
+      endMarker.on('dragend', () => {
+        const ll = endMarker.getLatLng();
+        onDrag({ lat: ll.lat, lon: ll.lng });
+      });
+    },
+    setCorner(p) {
+      if (cornerMarker) markerLayer.removeLayer(cornerMarker);
+      cornerMarker = null;
+      if (!p) return;
+      cornerMarker = L.marker([p.lat, p.lon], { icon: dot('corner', '▢'), keyboard: false }).addTo(
+        markerLayer
+      );
+    },
+
+    // -------- Zone
+    setZone(zone, { fit = false } = {}) {
+      zoneLayer.clearLayers();
+      if (!zone) return;
+      const style = {
+        color: '#2e7d32',
+        weight: 2,
+        dashArray: '8 6',
+        fillColor: '#2e7d32',
+        fillOpacity: 0.07,
+        interactive: false,
+      };
+      if (zone.kind === 'circle') {
+        L.circle([zone.center.lat, zone.center.lon], { ...style, radius: zone.radius }).addTo(
+          zoneLayer
+        );
+      } else {
+        L.rectangle(
+          [
+            [zone.south, zone.west],
+            [zone.north, zone.east],
+          ],
+          style
+        ).addTo(zoneLayer);
+      }
+      if (fit) map.fitBounds(zoneBounds(zone), fitOpts({ maxZoom: 15 }));
+    },
+
+    // -------- Tracés
+    /**
+     * @param {Array} variants  [{id, coords}]
+     * @param {number|null} selectedId
+     * @param {(id:number)=>void} onSelect
+     */
+    setRoutes(variants, selectedId, onSelect) {
+      routeLayer.clearLayers();
+      routeLines = [];
+      variants.forEach((v, i) => {
+        const color = ROUTE_COLORS[i % ROUTE_COLORS.length];
+        const latlngs = v.coords.map((p) => [p.lat, p.lon]);
+        const selected = v.id === selectedId;
+        const casing = L.polyline(latlngs, {
+          color: '#fff',
+          weight: selected ? 9 : 0,
+          opacity: 0.9,
+          interactive: false,
+        }).addTo(routeLayer);
+        const line = L.polyline(latlngs, {
+          color,
+          weight: selected ? 5 : 4,
+          opacity: selected ? 1 : 0.55,
+        }).addTo(routeLayer);
+        line.on('click', (e) => {
+          L.DomEvent.stopPropagation(e);
+          onSelect(v.id);
+        });
+        if (selected) {
+          casing.bringToFront();
+          line.bringToFront();
+        }
+        routeLines.push({ id: v.id, line, casing });
+      });
+    },
+    fitRoutes(variants) {
+      const pts = variants.flatMap((v) => v.coords.map((p) => [p.lat, p.lon]));
+      if (pts.length) map.fitBounds(L.latLngBounds(pts), fitOpts());
+    },
+    clearRoutes() {
+      routeLayer.clearLayers();
+      routeLines = [];
+      api.setHover(null);
+    },
+
+    /** Petit point mobile (survol du profil altimétrique). */
+    setHover(p) {
+      if (hoverMarker) {
+        markerLayer.removeLayer(hoverMarker);
+        hoverMarker = null;
+      }
+      if (!p) return;
+      hoverMarker = L.circleMarker([p.lat, p.lon], {
+        radius: 7,
+        color: '#fff',
+        weight: 3,
+        fillColor: '#111827',
+        fillOpacity: 1,
+        interactive: false,
+      }).addTo(markerLayer);
+    },
+
+    // -------- Position de l'utilisateur
+    setMe(p, accuracy) {
+      if (meMarker) markerLayer.removeLayer(meMarker);
+      if (meCircle) markerLayer.removeLayer(meCircle);
+      meMarker = L.circleMarker([p.lat, p.lon], {
+        radius: 8,
+        color: '#fff',
+        weight: 3,
+        fillColor: '#1a73e8',
+        fillOpacity: 1,
+        interactive: false,
+      }).addTo(markerLayer);
+      meCircle = L.circle([p.lat, p.lon], {
+        radius: accuracy || 0,
+        color: '#1a73e8',
+        weight: 1,
+        fillOpacity: 0.1,
+        interactive: false,
+      }).addTo(markerLayer);
+    },
+
+    flyTo(p, zoom = 14) {
+      map.setView([p.lat, p.lon], Math.max(map.getZoom(), zoom));
+    },
+    invalidate() {
+      map.invalidateSize();
+    },
+    /** Hauteur (px) masquée par la feuille du bas, pour les cadrages. */
+    setBottomPad(px) {
+      bottomPad = px;
+    },
+  };
+  return api;
+}
