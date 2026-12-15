@@ -27,7 +27,7 @@ import { drawProfile } from './profile.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.4 · design et déploiement';
+const APP_VERSION = 'v0.4.1 · Waze et Maps';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -571,7 +571,10 @@ function cardHtml(v, expanded) {
     ${v.flags.length ? `<i class="warn">${icon('i-warn')}hors critères</i>` : ''}`;
   let body = '';
   if (expanded) {
-    const nav = `https://www.google.com/maps/dir/?api=1&destination=${v.start.lat.toFixed(6)},${v.start.lon.toFixed(6)}&travelmode=driving`;
+    const lat = v.start.lat.toFixed(6);
+    const lon = v.start.lon.toFixed(6);
+    const mapsUrl = `https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}&travelmode=driving`;
+    const wazeUrl = `https://waze.com/ul?ll=${lat},${lon}&navigate=yes`;
     const quality =
       v.type === 'loop' && typeof v.overlap === 'number'
         ? `<br>Vraie boucle : ${Math.round(v.overlap * 100)} % de chemin repris`
@@ -586,8 +589,12 @@ function cardHtml(v, expanded) {
           <div class="stat"><b>−${v.descent}</b><span>D− (m)</span></div>
           <div class="stat"><b>${formatDuration(v.duration)}</b><span>Durée</span></div>
         </div>
-        <p class="start-line">${icon('i-pin')}<span>Départ : <b>${esc(v.startLabel || fmtCoord(v.start))}</b>
-          <a href="${nav}" target="_blank" rel="noopener">${icon('i-nav')}Y aller</a>${quality}</span></p>
+        <p class="start-line">${icon('i-pin')}<span>Départ : <b>${esc(v.startLabel || fmtCoord(v.start))}</b>${quality}</span></p>
+        <div class="goto">
+          <span>Se rendre au départ</span>
+          <a class="btn" href="${wazeUrl}" target="_blank" rel="noopener">${icon('i-nav')}Waze</a>
+          <a class="btn" href="${mapsUrl}" target="_blank" rel="noopener">${icon('i-nav')}Maps</a>
+        </div>
         ${v.flags.map((f) => `<p class="note">${icon('i-warn')}<span>${esc(f)}</span></p>`).join('')}
         <p class="profile-title">Profil altimétrique</p>
         <canvas class="profile"></canvas>

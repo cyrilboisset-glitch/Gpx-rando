@@ -204,3 +204,8 @@ details.opt > .btn { margin-top: 10px; width: 100%; }
 .dlg h2 { margin: 0 0 14px; font-size: 19px; }
 
 .stat b, .rc-title span, .rc-meta, .pair input, .slider b { font-variant-numeric: tabular-nums; }
+
+.goto { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+.goto span { flex: 1; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--faint); }
+.goto .btn { min-height: 40px; padding: 0 14px; text-decoration: none; color: var(--accent-dark); font-size: 14px; }
+.start-line br { display: block; margin-top: 2px; }

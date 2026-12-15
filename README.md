@@ -10,6 +10,7 @@ Sans serveur payant : tout tourne dans le navigateur, le routage utilise BRouter
 | 1 | Carte, zone (cercle / rectangle), recherche **automatique** des départs et des itinéraires (boucle, aller-retour, A → B, cochables ensemble), profil altimétrique, export / partage GPX | **fait** |
 | 2 | Profil BRouter « rando calme », score de tranquillité, revêtement (dur / stabilisé / terre) | à faire |
 | 3 | Météo le long du tracé, indice de boue, meilleure heure de départ | à faire |
+| 1+ | Se rendre au départ en voiture : boutons Waze et Google Maps sur chaque itinéraire | **fait** |
 | 4 | 10–20 variantes, dédoublonnage, filtres et tri, finitions | à faire |
 
 ## Utiliser sur le téléphone
