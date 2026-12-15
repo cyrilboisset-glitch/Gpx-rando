@@ -1,7 +1,9 @@
 // Rando Calme — orchestration de l'interface.
 // On choisit une ZONE ; l'appli trouve elle-même les départs et les itinéraires (boucles,
 // allers-retours, A → B — cochables simultanément) puis exporte le GPX.
-import { createMap, ROUTE_COLORS, BASE_LAYERS } from './map.js';
+import { createMap, ROUTE_COLORS, BASE_LAYERS, setScan25 } from './map.js';
+import { DEFAULT_FILTERS, ASC_UNLIMITED, activeFilterCount, filterVariants, sortVariants, wxBadge } from './filters.js';
+import { POI_KINDS, fetchPois } from './poi.js';
 import { loadSettings, saveSettings } from './store.js';
 import {
   LEVELS,
@@ -43,7 +45,7 @@ import { drawWeatherChart } from './wxchart.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.6 · tracé personnel';
+const APP_VERSION = 'v0.7 · variantes et filtres';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -53,6 +55,8 @@ const TYPE_ICON = { loop: 'i-loop', 'out-back': 'i-outback', ab: 'i-ab', custom:
 const icon = (name) => `<svg class="ic"><use href="#${name}"/></svg>`;
 
 // ------------------------------------------------------------------ Carte
+if (![8, 12, 16, 20].includes(S.count)) S.count = 12;
+setScan25(S.ignKey);
 const mapApi = createMap($('map'), { layer: S.layer, view: S.view });
 $('layerName').textContent = BASE_LAYERS[mapApi.baseKey].label;
 
@@ -61,6 +65,8 @@ let rectCorner = null;
 let variants = [];
 let selectedId = null;
 let abortCtl = null;
+let streaming = false; // recherche en cours : l'ordre d'arrivée est conservé jusqu'à la fin
+let flt = { ...DEFAULT_FILTERS, types: [...DEFAULT_FILTERS.types] };
 let clearProfileCursor = () => {};
 
 const persist = () => saveSettings(S);
@@ -207,6 +213,8 @@ function refreshForm() {
   $('surfInfo').textContent = SURF_INFO[S.surface];
   $('startTime').value = S.startTime;
   $('chkBest').checked = !!S.bestHour;
+  $('chkNoAsphalt').checked = !!S.noAsphalt;
+  $('chkForest').checked = !!S.forest;
   fillDays();
 
   if (S.zoneKind === 'circle') {
@@ -262,6 +270,14 @@ $('mixHard').addEventListener('change', persist);
 $('selDay').addEventListener('change', () => (S.dayOffset = Number($('selDay').value)));
 $('startTime').addEventListener('change', () => {
   if ($('startTime').value) S.startTime = $('startTime').value;
+  persist();
+});
+$('chkNoAsphalt').addEventListener('change', () => {
+  S.noAsphalt = $('chkNoAsphalt').checked;
+  persist();
+});
+$('chkForest').addEventListener('change', () => {
+  S.forest = $('chkForest').checked;
   persist();
 });
 $('chkBest').addEventListener('change', () => {
@@ -491,7 +507,7 @@ function setGenBar(text, ratio) {
   }
 }
 
-async function generate() {
+async function generate({ append = false } = {}) {
   formError('');
   if (abortCtl) abortCtl.abort();
 
@@ -514,26 +530,32 @@ async function generate() {
   const zone = currentZone();
   const ctl = (abortCtl = new AbortController());
   const target = ((S.distMin + S.distMax) / 2) * 1000;
+  const base = append ? variants.filter((x) => x.type !== 'custom') : [];
+  const want = append ? Math.max(4, Math.round(S.count / 2)) : S.count;
   let client = null;
   let customId = null;
   let popts = null;
 
   // Vue résultats tout de suite : les variantes s'affichent au fur et à mesure.
-  mapApi.clearRoutes();
-  clearProfileCursor();
-  variants = variants.filter((x) => x.type === 'custom'); // mes tracés personnels restent
-  selectedId = null;
-  $('routeList').innerHTML = '';
+  streaming = true;
+  if (!append) {
+    mapApi.clearRoutes();
+    clearProfileCursor();
+    variants = variants.filter((x) => x.type === 'custom'); // mes tracés personnels restent
+    selectedId = null;
+    $('routeList').innerHTML = '';
+    resetFilters();
+  }
   showView('results');
   setSheet('half');
-  setGenBar('Recherche des points de départ…', 0.04);
+  setGenBar(append ? 'Recherche d’autres itinéraires…' : 'Recherche des points de départ…', 0.04);
 
   try {
     // 0. Sol (météo des 7 derniers jours) et profil de routage « rando calme »
     setGenBar('Analyse du sol et préparation du profil…', 0.03);
     const surf = await resolveSurface(zone, ctl.signal);
     showMud(surf);
-    popts = { quiet: S.quiet, hard: surf.hard, wet: surf.wet, level: S.level };
+    popts = profileOpts(surf);
     try {
       customId = await ensureProfile(popts, ctl.signal);
     } catch (e) {
@@ -558,7 +580,7 @@ async function generate() {
     } else {
       const found = await findStartCandidates(zone, { signal: ctl.signal });
       source = found.source;
-      starts = pickSpread(found.candidates, Math.max(S.count, 8));
+      starts = pickSpread(found.candidates, Math.max(want, 8));
       if (source === 'grille') {
         toast('Départs choisis au hasard dans la zone (parkings indisponibles) — vérifie l’accès sur la carte.', { ms: 6000 });
       }
@@ -575,7 +597,9 @@ async function generate() {
         ascMin: S.ascMin,
         ascMax: S.ascMax,
         level: S.level,
-        count: S.count,
+        count: want,
+        existing: base.map((x) => x.coords),
+        idStart: append ? Math.max(0, ...base.map((x) => x.id)) + 1 : 1,
         signal: ctl.signal,
         onProgress: ({ done, total }) => {
           setGenBar(`${done} / ${total} itinéraires calculés…`, done / total);
@@ -587,8 +611,8 @@ async function generate() {
           }
           variants.push(v);
           renderList();
-          if (variants.filter((x) => x.type !== 'custom').length === 1) select(v.id, { fit: true });
-          else mapApi.setRoutes(variants, selectedId, (id) => select(id));
+          if (!append && variants.filter((x) => x.type !== 'custom').length === 1) select(v.id, { fit: true });
+          else mapApi.setRoutes(shown(), selectedId, (id) => select(id));
         },
       });
     let { routes, errors, stats } = await run(starts);
@@ -609,39 +633,41 @@ async function generate() {
       formError(explainEmpty(stats, errors));
       return;
     }
-    finishResults(target, errors);
+    finishResults(target, errors, want);
   } catch (e) {
     if (e && e.name === 'AbortError') {
       // Arrêt demandé : on garde ce qui a déjà été trouvé.
-      if (variants.length) finishResults(target, []);
+      if (variants.length) finishResults(target, [], want);
       else showView('form');
       return;
     }
     if (variants.length) {
-      finishResults(target, [e]);
+      finishResults(target, [e], want);
     } else {
       showView('form');
       formError(explainError(e));
     }
   } finally {
+    streaming = false;
     if (abortCtl === ctl) abortCtl = null;
   }
 }
 
-function finishResults(target, errors) {
+function finishResults(target, errors, want = S.count) {
+  streaming = false;
   setGenBar(null);
-  // Les mieux calés sur la distance visée d'abord (les boucles/allers-retours seulement : A → B libre).
-  variants.sort((a, b) => score(a, target) - score(b, target));
-  renderList();
-  mapApi.fitRoutes(variants);
-  if (errors.length && variants.length < S.count) {
-    toast(`${variants.length} itinéraire${variants.length > 1 ? 's' : ''} trouvé${variants.length > 1 ? 's' : ''} sur ${S.count} visés.`, { ms: 5000 });
+  renderList(); // le tri (pertinence : les mieux calés sur la distance visée d'abord) s'applique ici
+  mapApi.fitRoutes(shown());
+  const got = variants.filter((x) => x.type !== 'custom').length;
+  if (errors.length && got < want) {
+    toast(`${got} itinéraire${got > 1 ? 's' : ''} trouvé${got > 1 ? 's' : ''} sur ${want} visés.`, { ms: 5000 });
   }
+  if (flt.dry || flt.sort === 'wx') loadAllWeather();
 }
-const score = (v, target) => v.type === 'custom' ? -1e9 : (v.type === 'ab' ? 0.5 * Math.abs(v.distance - target) : Math.abs(v.distance - target)) + (v.flags.length ? 1e6 : 0);
 
-$('btnGenerate').addEventListener('click', generate);
-$('btnRegen').addEventListener('click', generate);
+$('btnGenerate').addEventListener('click', () => generate());
+$('btnRegen').addEventListener('click', () => generate());
+$('btnMore').addEventListener('click', () => generate({ append: true }));
 $('btnStop').addEventListener('click', () => abortCtl && abortCtl.abort());
 $('btnBack').addEventListener('click', () => {
   if (abortCtl) abortCtl.abort();
@@ -650,6 +676,7 @@ $('btnBack').addEventListener('click', () => {
   clearProfileCursor();
   variants = variants.filter((x) => x.type === 'custom');
   selectedId = null;
+  streaming = false;
   $('mudBanner').hidden = true;
   showView('form');
 });
@@ -662,10 +689,31 @@ function esc(s) {
   return String(s).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
 }
 
+function wxBadgeHtml(v) {
+  const b = wxBadge(v);
+  return b ? `<i class="wxb ${b.level}">${b.label}</i>` : '';
+}
+
+const poiLine = (q) =>
+  `<li><i style="background:${POI_KINDS[q.kind].color}"></i>${esc(q.name || POI_KINDS[q.kind].short)}<span>km ${String(Math.round(q.km * 10) / 10).replace('.', ',')} · ${q.dist} m</span></li>`;
+
+function poiHtml(v) {
+  let inner;
+  if (v.poiState === 'loading') inner = '<p>Recherche des sources, abris et cabanes…</p>';
+  else if (v.poiState === 'error') inner = '<p>Points d’intérêt indisponibles : serveur OpenStreetMap injoignable pour le moment.</p>';
+  else if (!v.pois || !v.pois.length) inner = '<p>Aucune source, abri ni cabane recensé à moins de 150 m du tracé (selon OpenStreetMap).</p>';
+  else {
+    const shown12 = v.pois.slice(0, 12);
+    inner = `<ul>${shown12.map(poiLine).join('')}</ul>${v.pois.length > 12 ? `<p>+ ${v.pois.length - 12} autres, ajoutés au fichier GPX.</p>` : '<p>Ajoutés au fichier GPX comme points nommés.</p>'}`;
+  }
+  return `<div class="pois"><p class="profile-title">Points utiles sur le parcours</p>${inner}</div>`;
+}
+
 function cardHtml(v, expanded) {
   const meta = `
     <i>${icon('i-up')}${v.ascent} m</i>
     <i>${icon('i-clock')}${formatDuration(v.duration)}</i>
+    ${wxBadgeHtml(v)}
     ${v.flags.length ? `<i class="warn">${icon('i-warn')}hors critères</i>` : ''}`;
   let body = '';
   if (expanded) {
@@ -695,6 +743,7 @@ function cardHtml(v, expanded) {
         </div>
         ${v.flags.map((f) => `<p class="note">${icon('i-warn')}<span>${esc(f)}</span></p>`).join('')}
         ${qualHtml(v)}
+        ${poiHtml(v)}
         <div class="modes" role="group" aria-label="Couleur du tracé">${modesHtml(v)}</div>
         <p class="small" data-legend></p>
         <div class="wx" data-wx></div>
@@ -720,14 +769,28 @@ function cardHtml(v, expanded) {
     </button>${body}`;
 }
 
+/** Itinéraires affichés : filtrés puis triés (pendant la recherche, ordre d'arrivée). */
+function shown() {
+  const list = filterVariants(variants, flt);
+  return streaming ? list : sortVariants(list, flt.sort, ((S.distMin + S.distMax) / 2) * 1000);
+}
+
 function renderList() {
   clearProfileCursor();
+  const list = shown();
   const title = $('listTitle');
   title.hidden = variants.length === 0;
-  title.textContent = `${variants.length} itinéraire${variants.length > 1 ? 's' : ''} · touche-en un pour le déplier`;
+  title.textContent =
+    list.length === variants.length
+      ? `${variants.length} itinéraire${variants.length > 1 ? 's' : ''} · touche-en un pour le déplier`
+      : `${list.length} sur ${variants.length} itinéraires · filtres actifs`;
+  renderFilterBox(list.length);
   const ul = $('routeList');
   ul.innerHTML = '';
-  variants.forEach((v) => {
+  if (variants.length && !list.length) {
+    ul.innerHTML = '<li class="empty">Aucun itinéraire ne correspond aux filtres. Assouplis-les ou réinitialise-les.</li>';
+  }
+  list.forEach((v) => {
     const expanded = v.id === selectedId;
     const li = document.createElement('li');
     li.className = 'rc';
@@ -748,7 +811,7 @@ function renderList() {
     }
     ul.appendChild(li);
   });
-  const sel = variants.find((v) => v.id === selectedId);
+  const sel = list.find((v) => v.id === selectedId);
   if (sel) {
     const canvas = ul.querySelector('li[aria-expanded="true"] canvas');
     requestAnimationFrame(() => {
@@ -765,13 +828,14 @@ function renderList() {
 function toggle(id) {
   if (id === selectedId) {
     selectedId = null;
-    mapApi.setRoutes(variants, null, (pid) => select(pid, { scroll: true }));
+    mapApi.setRoutes(shown(), null, (pid) => select(pid, { scroll: true }));
     mapApi.setSelectedEnds(null);
+    mapApi.setPois(null);
     mapApi.setHover(null);
     mapApi.setTrackColors(null);
     mapApi.setHiker(null);
     renderList();
-    mapApi.fitRoutes(variants);
+    mapApi.fitRoutes(shown());
   } else {
     select(id, { fitOne: true, scroll: true });
   }
@@ -782,9 +846,10 @@ function select(id, { fit = false, fitOne = false, scroll = false } = {}) {
   if (!v) return;
   selectedId = id;
   mapApi.setHiker(null);
-  mapApi.setRoutes(variants, id, (pid) => select(pid, { scroll: true }));
+  mapApi.setRoutes(shown(), id, (pid) => select(pid, { scroll: true }));
   mapApi.setSelectedEnds(v);
-  if (fit) mapApi.fitRoutes(variants);
+  mapApi.setPois(v.pois || null);
+  if (fit) mapApi.fitRoutes(shown());
   if (fitOne) mapApi.fitRoutes([v]);
   renderList();
   enrich(v);
@@ -816,6 +881,14 @@ function makeGpx(v) {
     if (turn) waypoints.push({ ...turn, name: 'Demi-tour', sym: 'Flag, Blue' });
   } else {
     waypoints.push({ ...first, name: startName + ' / arrivée', sym: 'Flag, Green' });
+  }
+  for (const q of v.pois || []) {
+    waypoints.push({
+      lat: q.lat,
+      lon: q.lon,
+      name: q.name ? `${POI_KINDS[q.kind].short} – ${q.name}` : POI_KINDS[q.kind].short,
+      sym: q.kind === 'water' ? 'Drinking Water' : 'Building',
+    });
   }
   const desc =
     `${formatKm(v.distance)}, D+ ${v.ascent} m, D- ${v.descent} m, ` +
@@ -894,6 +967,18 @@ async function loadMud(center, signal) {
 }
 
 /** Revêtement voulu : { hard: 0–100 | null, wet, mud } selon le mode (Auto = d'après la météo passée). */
+/** Options du profil de routage « rando calme » (mêmes réglages pour la recherche et le tracé perso). */
+function profileOpts(surf) {
+  return {
+    quiet: S.quiet,
+    hard: surf.hard,
+    wet: surf.wet,
+    level: S.level,
+    noAsphalt: !!S.noAsphalt && S.surface !== 'hard',
+    forest: !!S.forest,
+  };
+}
+
 async function resolveSurface(zone, signal) {
   const mud = await loadMud(zoneCenter(zone), signal);
   mudState = mud;
@@ -1095,6 +1180,27 @@ function enrich(v) {
       });
   }
   loadWeather(v);
+  loadPois(v);
+}
+
+function loadPois(v) {
+  if (v._poiTried) return;
+  v._poiTried = true;
+  v.poiState = 'loading';
+  fetchPois(v.coords)
+    .then((p) => {
+      v.pois = p;
+      v.poiState = 'ok';
+    })
+    .catch(() => {
+      v.poiState = 'error';
+    })
+    .finally(() => {
+      if (v.id === selectedId) {
+        mapApi.setPois(v.pois || null);
+        renderList();
+      }
+    });
 }
 
 const dayStartMs = (dayOffset, offsetSec) => {
@@ -1247,7 +1353,7 @@ function straightCoords(a, b) {
 function getDrawClient() {
   if (draw.client) return draw.client;
   // Profil « rando calme » déjà envoyé au serveur lors d'une recherche : on le réutilise ; sinon profils standard.
-  const popts = { quiet: S.quiet, hard: S.surface === 'hard' ? 100 : S.surface === 'soil' ? 0 : S.surface === 'mixed' ? S.mixHard : mudState ? mudState.hardShare : null, wet: !!(mudState && mudState.wet), level: S.level };
+  const popts = profileOpts({ hard: S.surface === 'hard' ? 100 : S.surface === 'soil' ? 0 : S.surface === 'mixed' ? S.mixHard : mudState ? mudState.hardShare : null, wet: !!(mudState && mudState.wet) });
   const hit = profStore()[profKey(popts)];
   const custom = hit && Date.now() - hit.t < 6 * 3600000 ? hit.id : null;
   const std = S.profile && DEFAULT_PROFILES.includes(S.profile) ? [S.profile, ...DEFAULT_PROFILES.filter((p) => p !== S.profile)] : DEFAULT_PROFILES;
@@ -1290,7 +1396,7 @@ function leaveDraw({ restore = true } = {}) {
   document.body.classList.remove('drawing');
   mapApi.setDraft([], [], null);
   setSheet(sheetBeforePick === 'min' ? 'half' : sheetBeforePick);
-  if (restore && variants.length) mapApi.setRoutes(variants, selectedId, (pid) => select(pid, { scroll: true }));
+  if (restore && variants.length) mapApi.setRoutes(shown(), selectedId, (pid) => select(pid, { scroll: true }));
 }
 
 function draftCoords() {
@@ -1459,15 +1565,113 @@ function finishDraw() {
   select(id, { fitOne: true, scroll: true });
 }
 
+// ------------------------------------------------------------- Tri et filtres
+const fltIds = { calm: 'fltCalm', asph: 'fltAsph', soil: 'fltSoil', asc: 'fltAsc' };
+
+function resetFilters() {
+  flt = { ...DEFAULT_FILTERS, types: [...DEFAULT_FILTERS.types] };
+}
+
+function renderFilterBox(count) {
+  const box = $('fltBox');
+  box.hidden = variants.length < 2;
+  const n = activeFilterCount(flt);
+  $('fltTitle').textContent = n ? `Trier et filtrer · ${n} filtre${n > 1 ? 's' : ''} actif${n > 1 ? 's' : ''} (${count}/${variants.length})` : 'Trier et filtrer';
+  $('sortBy').value = flt.sort;
+  document.querySelectorAll('#fltTypes .chip').forEach((c) => c.setAttribute('aria-pressed', String(flt.types.includes(c.dataset.value))));
+  for (const k of Object.keys(fltIds)) $(fltIds[k]).value = flt[k];
+  $('fltCalmV').textContent = String(flt.calm);
+  $('fltAsphV').textContent = `${flt.asph} %`;
+  $('fltSoilV').textContent = `${flt.soil} %`;
+  $('fltAscV').textContent = flt.asc >= ASC_UNLIMITED ? 'illimité' : `${flt.asc} m`;
+  $('fltDry').checked = flt.dry;
+}
+
+/** Après un changement de tri ou de filtre : on réaffiche liste et carte. */
+function onFilterChange({ fit = true } = {}) {
+  if (flt.dry || flt.sort === 'wx') loadAllWeather();
+  const list = shown();
+  if (selectedId != null && !list.some((v) => v.id === selectedId)) {
+    selectedId = null;
+    mapApi.setSelectedEnds(null);
+    mapApi.setPois(null);
+    mapApi.setHover(null);
+    mapApi.setTrackColors(null);
+    mapApi.setHiker(null);
+  }
+  mapApi.setRoutes(list, selectedId, (pid) => select(pid, { scroll: true }));
+  renderList();
+  if (fit && list.length && selectedId == null) mapApi.fitRoutes(list);
+}
+
+$('sortBy').addEventListener('change', () => {
+  flt.sort = $('sortBy').value;
+  onFilterChange({ fit: false });
+});
+$('fltTypes').addEventListener('click', (e) => {
+  const b = e.target.closest('.chip');
+  if (!b) return;
+  const t = b.dataset.value;
+  const on = flt.types.includes(t);
+  if (on && flt.types.length === 1) return; // au moins un type
+  flt.types = on ? flt.types.filter((x) => x !== t) : [...flt.types, t];
+  onFilterChange();
+});
+for (const k of Object.keys(fltIds)) {
+  $(fltIds[k]).addEventListener('input', () => {
+    flt[k] = Number($(fltIds[k]).value);
+    onFilterChange({ fit: false });
+  });
+  $(fltIds[k]).addEventListener('change', () => onFilterChange());
+}
+$('fltDry').addEventListener('change', () => {
+  flt.dry = $('fltDry').checked;
+  onFilterChange({ fit: false });
+});
+$('fltReset').addEventListener('click', () => {
+  const sort = flt.sort;
+  resetFilters();
+  flt.sort = sort;
+  onFilterChange();
+});
+
+let wxAllBusy = false;
+/** Météo de chaque itinéraire (3 requêtes à la fois) pour le tri météo et le filtre « sans pluie ». */
+async function loadAllWeather() {
+  if (wxAllBusy) return;
+  wxAllBusy = true;
+  try {
+    const todo = variants.filter((v) => !(v.wx && v.wx.ws) && !v.wxLoading && !v.wxError);
+    let next = 0;
+    const worker = async () => {
+      while (next < todo.length) {
+        const v = todo[next++];
+        await loadWeather(v);
+        onFilterChange({ fit: false });
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+  } finally {
+    wxAllBusy = false;
+  }
+}
+
 // ---------------------------------------------------------------------- Réglages
 $('btnSettings').addEventListener('click', () => {
   $('setBrouter').value = S.brouterUrl || '';
+  $('setIgnKey').value = S.ignKey || '';
   $('versionInfo').textContent = `Rando Calme · ${APP_VERSION}`;
   $('dlgSettings').showModal();
 });
 $('dlgSettings').addEventListener('close', () => {
   if ($('dlgSettings').returnValue === 'save') {
     S.brouterUrl = $('setBrouter').value.trim().replace(/\/+$/, '');
+    S.ignKey = $('setIgnKey').value.trim();
+    setScan25(S.ignKey);
+    if (!S.ignKey && mapApi.baseKey === 'scan25') {
+      mapApi.setBase('topo');
+      $('layerName').textContent = BASE_LAYERS.topo.label;
+    }
     persist();
     toast('Réglages enregistrés.');
   }

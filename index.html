@@ -148,9 +148,10 @@
           </div>
           <p class="lbl">Nombre de propositions</p>
           <div class="seg" id="segCount" role="radiogroup" aria-label="Nombre de propositions">
-            <button type="button" role="radio" data-value="4">4</button>
             <button type="button" role="radio" data-value="8">8</button>
             <button type="button" role="radio" data-value="12">12</button>
+            <button type="button" role="radio" data-value="16">16</button>
+            <button type="button" role="radio" data-value="20">20</button>
           </div>
         </section>
 
@@ -173,6 +174,8 @@
             <input id="mixHard" type="range" min="0" max="100" step="25" value="50">
           </label>
           <p id="surfInfo" class="info"></p>
+          <label class="check"><input id="chkNoAsphalt" type="checkbox"><span>Éviter le bitume</span></label>
+          <label class="check"><input id="chkForest" type="checkbox"><span>Privilégier la forêt</span></label>
         </section>
 
         <section class="block">
@@ -209,8 +212,36 @@
       <div id="viewResults" hidden>
         <div class="res-top">
           <button id="btnBack" class="btn ghost" type="button"><svg class="ic"><use href="#i-back"/></svg>Modifier</button>
+          <button id="btnMore" class="btn ghost" type="button"><svg class="ic"><use href="#i-up"/></svg>Plus d’itinéraires</button>
           <button id="btnRegen" class="btn ghost" type="button"><svg class="ic"><use href="#i-refresh"/></svg>Relancer</button>
         </div>
+        <details id="fltBox" class="flt" hidden>
+          <summary><span id="fltTitle">Trier et filtrer</span><svg class="ic"><use href="#i-chevron"/></svg></summary>
+          <label class="field">Trier par
+            <select id="sortBy">
+              <option value="rel">Pertinence (distance visée)</option>
+              <option value="dist">Distance</option>
+              <option value="asc">Dénivelé positif</option>
+              <option value="calm">Tranquillité</option>
+              <option value="asph">Moins de bitume</option>
+              <option value="soil">Moins de terre</option>
+              <option value="wx">Météo (moins de pluie et de vent)</option>
+            </select>
+          </label>
+          <p class="lbl">Types</p>
+          <div class="tiles" id="fltTypes">
+            <button type="button" class="chip" data-value="loop" aria-pressed="true">Boucle<em><svg class="ic"><use href="#i-check"/></svg></em></button>
+            <button type="button" class="chip" data-value="out-back" aria-pressed="true">Aller-retour<em><svg class="ic"><use href="#i-check"/></svg></em></button>
+            <button type="button" class="chip" data-value="ab" aria-pressed="true">A → B<em><svg class="ic"><use href="#i-check"/></svg></em></button>
+            <button type="button" class="chip" data-value="custom" aria-pressed="true">Mes tracés<em><svg class="ic"><use href="#i-check"/></svg></em></button>
+          </div>
+          <label class="slider"><span>Calme minimum <b id="fltCalmV">0</b></span><input id="fltCalm" type="range" min="0" max="90" step="10" value="0"></label>
+          <label class="slider"><span>Bitume maximum <b id="fltAsphV">100 %</b></span><input id="fltAsph" type="range" min="0" max="100" step="10" value="100"></label>
+          <label class="slider"><span>Terre maximum <b id="fltSoilV">100 %</b></span><input id="fltSoil" type="range" min="0" max="100" step="10" value="100"></label>
+          <label class="slider"><span>D+ maximum <b id="fltAscV">illimité</b></span><input id="fltAsc" type="range" min="100" max="2100" step="100" value="2100"></label>
+          <label class="check"><input id="fltDry" type="checkbox"><span>Sans pluie ni orage (charge la météo de chaque itinéraire)</span></label>
+          <button id="fltReset" class="btn" type="button">Réinitialiser les filtres</button>
+        </details>
         <div id="mudBanner" class="mud" hidden></div>
         <div id="genBar" class="gen-bar" hidden>
           <div class="line"><span id="genText"></span><button id="btnStop" type="button">Arrêter</button></div>
@@ -229,6 +260,10 @@
       <label class="field">Serveur BRouter
         <input id="setBrouter" type="url" inputmode="url" placeholder="https://brouter.de/brouter" autocomplete="off">
         <small>Laisse vide pour utiliser le serveur public. Utile si tu héberges ton propre BRouter.</small>
+      </label>
+      <label class="field">Clé IGN (facultative)
+        <input id="setIgnKey" type="text" autocomplete="off" placeholder="clé de la Géoplateforme">
+        <small>Ajoute le fond « SCAN 25 » (carte IGN détaillée) au bouton des fonds de carte. Sans clé, le Plan IGN reste disponible.</small>
       </label>
       <div class="row gap">
         <button id="btnSettingsSave" class="btn primary" value="save">Enregistrer</button>

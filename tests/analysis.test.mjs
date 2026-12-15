@@ -97,3 +97,14 @@ test('slopeStats : pente max et tronçons raides', () => {
   assert.ok(k.maxSlope >= 25, String(k.maxSlope));
   assert.ok(k.steepKm > 0.2);
 });
+
+import { sharedFraction, isDuplicate } from '../js/geo.js';
+test('chevauchement : même tracé / tracé décalé / tracé différent', () => {
+  const line = (dLon = 0, n = 60) => Array.from({ length: n }, (_, i) => ({ lat: 45 + i * 0.0006, lon: 6 + dLon }));
+  assert.ok(sharedFraction(line(), line()) > 0.98);
+  assert.ok(isDuplicate(line(), line(0.00005))); // ≈ 4 m d'écart
+  assert.ok(!isDuplicate(line(), line(0.003))); // ≈ 235 m
+  // moitié commune : pas un doublon (< 80 %)
+  const half = line().slice(0, 30).concat(line(0.01).slice(30));
+  assert.ok(!isDuplicate(line(), half));
+});

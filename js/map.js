@@ -26,7 +26,7 @@ export const BASE_LAYERS = {
     label: 'Plan IGN',
     url:
       'https://data.geopf.fr/wmts?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0' +
-      '&LAYER=GEOGRAPHICALGRANDSYSTEMS.PLANIGNV2&STYLE=normal&FORMAT=image/png' +
+      '&LAYER=GEOGRAPHICALGRIDSYSTEMS.PLANIGNV2&STYLE=normal&FORMAT=image/png' +
       '&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}',
     options: {
       maxZoom: 18,
@@ -34,6 +34,26 @@ export const BASE_LAYERS = {
     },
   },
 };
+
+/**
+ * SCAN 25 / cartes IGN détaillées : service privé de la Géoplateforme, il faut une clé personnelle.
+ * Sans clé (ou clé vide) la couche est retirée de la liste des fonds.
+ */
+export function setScan25(key) {
+  const k = (key || '').trim();
+  if (!k) {
+    delete BASE_LAYERS.scan25;
+    return;
+  }
+  BASE_LAYERS.scan25 = {
+    label: 'SCAN 25',
+    url:
+      `https://data.geopf.fr/private/wmts?apikey=${encodeURIComponent(k)}&SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0` +
+      '&LAYER=GEOGRAPHICALGRIDSYSTEMS.MAPS&STYLE=normal&FORMAT=image/jpeg' +
+      '&TILEMATRIXSET=PM&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}',
+    options: { maxZoom: 18, attribution: '© <a href="https://geoservices.ign.fr">IGN</a> SCAN 25' },
+  };
+}
 
 // Couleurs des variantes (lisibles sur fond topo)
 export const ROUTE_COLORS = [
@@ -74,6 +94,7 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
   const routeLayer = L.layerGroup().addTo(map);
   const markerLayer = L.layerGroup().addTo(map);
   const draftLayer = L.layerGroup().addTo(map);
+  const poiLayer = L.layerGroup().addTo(map);
   const selLayer = L.layerGroup().addTo(map);
   let startMarker = null;
   let centerMarker = null;
@@ -236,6 +257,7 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
       if (pts.length) map.fitBounds(L.latLngBounds(pts), fitOpts());
     },
     clearRoutes() {
+      api.setPois(null);
       api.setTrackColors(null);
       api.setHiker(null);
       routeLayer.clearLayers();
@@ -288,6 +310,17 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
         m.on('dragend', (e) => onDrag && onDrag(i, { lat: e.target.getLatLng().lat, lon: e.target.getLatLng().lng }));
         m.addTo(draftLayer);
       });
+    },
+    /** Sources, abris, cabanes le long du parcours sélectionné. */
+    setPois(pois) {
+      poiLayer.clearLayers();
+      for (const q of pois || []) {
+        const color = { water: '#1d6fd1', shelter: '#d97706', hut: '#8b5e34' }[q.kind] || '#555';
+        L.marker([q.lat, q.lon], {
+          icon: L.divIcon({ className: 'poi', html: `<span style="background:${color}"></span>`, iconSize: [14, 14], iconAnchor: [7, 7] }),
+          interactive: true, keyboard: false,
+        }).bindTooltip(q.name || { water: 'Source', shelter: 'Abri', hut: 'Cabane' }[q.kind], { direction: 'top' }).addTo(poiLayer);
+      }
     },
     setHover(p) {
       if (hoverMarker) {

@@ -12,7 +12,7 @@ Sans serveur payant : tout tourne dans le navigateur, le routage utilise BRouter
 | 3 | Météo à l'heure de passage tous les 500 m (Open-Meteo, Météo-France), indice de boue, mode Auto, alertes, meilleure heure de départ, curseur d'heure, graphique, cache hors ligne | **fait** |
 | 1+ | Se rendre au départ en voiture : boutons Waze et Google Maps sur chaque itinéraire | **fait** |
 | 2+ | Tracer son propre parcours : points posés sur la carte, tronçons qui suivent les chemins (ou ligne droite), boucler, retour, déplacer un point, fiche complète (calme, météo, profil) et export GPX | **fait** |
-| 4 | 10–20 variantes, dédoublonnage, filtres et tri, finitions | à faire |
+| 4 | 8 à 20 itinéraires, formes variées, dédoublonnage (> 80 % de chemin commun), « Plus d'itinéraires », tri et filtres (distance, D+, calme, bitume, terre, météo, types), sources / abris / cabanes en points GPX, options « éviter le bitume » et « privilégier la forêt », fond SCAN 25 avec clé IGN. Plan IGN corrigé (mauvais nom de couche depuis l'étape 1) | **fait** (voir limites) |
 
 ## Utiliser sur le téléphone
 
@@ -80,3 +80,13 @@ tests/                         tests Node (`node --test`)
   L'adresse est modifiable dans *Réglages* (BRouter auto-hébergé possible).
 - Fonds de carte : OpenTopoMap, OpenStreetMap, Plan IGN (Géoplateforme, sans clé).
 - Les noms de fichiers GPX sont en ASCII ; le partage utilise la feuille de partage Android (repli : téléchargement).
+
+## Étape 4 : variantes, filtres, finitions
+
+- **Variantes** : 8, 12, 16 ou 20 propositions. Les boucles varient en direction, en largeur et en allongement ; tout itinéraire dont plus de 80 % du tracé est déjà dans un autre est écarté. « Plus d'itinéraires » en ajoute la moitié sans toucher à ceux déjà trouvés ; « Relancer » repart de zéro (mes tracés restent).
+- **Tri et filtres** (`js/filters.js`) : pertinence, distance, D+, calme, moins de bitume, moins de terre, météo ; types, calme minimum, bitume et terre maximum, D+ maximum, « sans pluie ni orage » (charge la météo de chaque itinéraire, 3 requêtes à la fois). La carte suit la liste.
+- **Points utiles** (`js/poi.js`) : sources, abris, cabanes à moins de 150 m du tracé (Overpass, cache 7 jours), affichés sur la carte, listés dans la fiche et ajoutés au GPX comme points nommés.
+- **Options** : « Éviter le bitume » et « Privilégier la forêt » modifient le profil de routage envoyé à BRouter.
+- **SCAN 25** : champ « Clé IGN » dans les réglages ; ajoute un fond au bouton des fonds de carte (service privé de la Géoplateforme, couche `GEOGRAPHICALGRIDSYSTEMS.MAPS`, non vérifiée sans clé).
+
+Non fait : « privilégier crêtes », « chien autorisé » et les points d'eau comme critère de routage (BRouter ne sait pas les exprimer).

@@ -6,7 +6,10 @@ export const DEFAULTS = {
   center: null, // centre de la zone circulaire {lat, lon}
   start: null, // départ imposé (facultatif) {lat, lon}
   types: ['loop', 'out-back'], // cases cochées : loop | out-back | ab
-  count: 8, // nombre de propositions visées
+  count: 12, // nombre de propositions visées
+  noAsphalt: false, // option : éviter le bitume
+  forest: false, // option : privilégier la forêt
+  ignKey: '', // clé IGN facultative (SCAN 25)
   zoneKind: 'circle', // circle | rect
   radiusKm: 8,
   rect: null, // {south, west, north, east}

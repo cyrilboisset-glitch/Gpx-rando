@@ -386,3 +386,41 @@ export function formatDuration(seconds) {
 export function formatKm(meters, digits = 1) {
   return (meters / 1000).toFixed(digits).replace('.', ',') + ' km';
 }
+
+/**
+ * Part (0–1) de la longueur de `a` qui passe à moins de `tol` m de `b`.
+ * Sert à repérer les variantes quasi identiques (chevauchement > 80 %).
+ */
+export function sharedFraction(a, b, tol = 25) {
+  if (a.length < 2 || !b.length) return 0;
+  const cell = 0.0004; // ≈ 45 m
+  const key = (p) => `${Math.round(p.lat / cell)},${Math.round(p.lon / cell)}`;
+  const grid = new Map();
+  for (const q of resample(b, 12)) {
+    const k = key(q);
+    if (!grid.has(k)) grid.set(k, []);
+    grid.get(k).push(q);
+  }
+  let near = 0;
+  let total = 0;
+  const ra = resample(a, 12);
+  for (const p of ra) {
+    total++;
+    const cy = Math.round(p.lat / cell);
+    const cx = Math.round(p.lon / cell);
+    let hit = false;
+    for (let dy = -1; dy <= 1 && !hit; dy++) {
+      for (let dx = -1; dx <= 1 && !hit; dx++) {
+        const cand = grid.get(`${cy + dy},${cx + dx}`);
+        if (cand && cand.some((q) => distance(p, q) <= tol)) hit = true;
+      }
+    }
+    if (hit) near++;
+  }
+  return total ? near / total : 0;
+}
+
+/** Deux tracés sont des doublons si l'un recouvre l'autre à plus de `limit`. */
+export function isDuplicate(a, b, limit = 0.8) {
+  return Math.max(sharedFraction(a, b), sharedFraction(b, a)) > limit;
+}

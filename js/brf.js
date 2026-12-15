@@ -19,13 +19,15 @@ export function normalizeOptions(o = {}) {
     quiet: Math.round(clamp(o.quiet ?? 60, 0, 100) / 10) * 10,
     hard: o.hard == null ? null : Math.round(clamp(o.hard, 0, 100) / 25) * 25,
     wet: !!o.wet,
+    noAsphalt: !!o.noAsphalt,
+    forest: !!o.forest,
     level: SAC[o.level] ? o.level : 'moyen',
   };
 }
 
 export function profileKey(o) {
   const n = normalizeOptions(o);
-  return `rc1-q${n.quiet}-h${n.hard ?? 'x'}-w${n.wet ? 1 : 0}-${n.level}`;
+  return `rc2-q${n.quiet}-h${n.hard ?? 'x'}-w${n.wet ? 1 : 0}-a${n.noAsphalt ? 1 : 0}-f${n.forest ? 1 : 0}-${n.level}`;
 }
 
 function sub(text, re, replacement) {
@@ -42,12 +44,13 @@ export function buildProfileText(opts) {
   const wSoft = o.hard == null ? 0 : Math.max(0, 0.5 - h) * 2 * 1.4; // pénalité sur la terre (mode goudron)
   // NB : « dur » pénalise donc la terre ; on nomme les poids par ce qu'ils PÉNALISENT.
   const penaltyOnSoil = wHard;
-  const penaltyOnHard = wSoft;
+  const penaltyOnHard = o.noAsphalt ? Math.max(wSoft, 1.6) : wSoft; // « éviter le bitume »
   const [sacLimit, sacPref] = SAC[o.level];
 
   let t = TEMPLATE;
   t = sub(t, /^assign\s+iswet\s+0\b.*$/m, `assign   iswet                    ${o.wet ? 1 : 0}`);
   t = sub(t, /^assign\s+hiking_routes_preference\s+0\.20\b.*$/m, 'assign   hiking_routes_preference 0.0');
+  if (o.forest) t = sub(t, /^assign\s+consider_forest\s*=\s*false\b.*$/m, 'assign   consider_forest        = true');
   t = sub(t, /^assign\s+SAC_scale_limit\s+3\b.*$/m, `assign   SAC_scale_limit          ${sacLimit}`);
   t = sub(t, /^assign\s+SAC_scale_preferred\s+1\b.*$/m, `assign   SAC_scale_preferred      ${sacPref}`);
   // Variables globales de « rando calme »

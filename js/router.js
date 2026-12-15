@@ -12,6 +12,7 @@ import {
   pathLength,
   removeSpurs,
   rayExit,
+  isDuplicate,
 } from './geo.js';
 import { analyzeRoute, attachWays } from './analysis.js';
 
@@ -209,11 +210,16 @@ function pullIntoZone(zone, start, p) {
 }
 
 /** Waypoints d'une boucle : cercle de diamètre `diam` passant par le départ. */
-export function loopWaypoints(start, brg, diam, wobble = [0, 0, 0]) {
+export function loopWaypoints(start, brg, diam, wobble = [0, 0, 0], stretch = 1) {
   const r = diam / 2;
   const centre = destination(start, brg, r);
   const a0 = wrap360(brg + 180); // direction centre → départ
-  return [100, 180, 260].map((off, i) => destination(centre, wrap360(a0 + off), r * (1 + wobble[i])));
+  // `stretch` allonge la boucle dans la direction du départ (> 1) ou l'élargit (< 1) : formes variées.
+  return [100, 180, 260].map((off, i) => {
+    const ang = wrap360(a0 + off);
+    const along = Math.abs(Math.cos(((ang - brg) * Math.PI) / 180)); // 1 = dans l'axe
+    return destination(centre, ang, r * (1 + wobble[i]) * (1 + (stretch - 1) * along));
+  });
 }
 
 /** Retire les branches en aller-retour d'un tracé et recalcule distance / dénivelé. */
@@ -246,9 +252,10 @@ const RELAXED_OVERLAP = 0.25;
  */
 export async function buildLoop(client, {
   start, zone, target, brg, rng = Math.random, tolerance = 0.15,
-  maxOverlap = MAX_LOOP_OVERLAP, maxRelError = MAX_REL_ERROR, attempts = 3,
+  maxOverlap = MAX_LOOP_OVERLAP, maxRelError = MAX_REL_ERROR, attempts = 3, variety = 0,
 }) {
-  const wobble = [0, 1, 2].map(() => (rng() - 0.5) * 0.24);
+  const wobble = [0, 1, 2].map(() => (rng() - 0.5) * (0.24 + variety * 0.3));
+  const stretch = 1 + (rng() - 0.5) * variety * 1.2; // variety 0 = cercle régulier
   brg = steer(zone, start, brg, target / (Math.PI * DETOUR) / 0.85);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.85;
@@ -257,7 +264,7 @@ export async function buildLoop(client, {
 
   let best = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const wps = loopWaypoints(start, brg, diam, wobble).map((p) => pullIntoZone(zone, start, p));
+    const wps = loopWaypoints(start, brg, diam, wobble, stretch).map((p) => pullIntoZone(zone, start, p));
     let r = cleanRoute(await client.route([start, ...wps, start]));
     let overlap = overlapFraction(r.coords);
     if (overlap > maxOverlap) {
@@ -407,6 +414,8 @@ export async function generateRoutes(client, opts) {
     rng = Math.random,
     onProgress = () => {},
     onRoute = () => {},
+    existing = [], // tracés déjà affichés : on n'en redonne pas de quasi identiques
+    idStart = 1,
     signal,
   } = opts;
   if (!starts || !starts.length) throw new RouteError('aucun point de départ', { code: 'nostart' });
@@ -417,7 +426,7 @@ export async function generateRoutes(client, opts) {
   const push = (r, extra) => {
     const type = extra.type;
     const v = {
-      id: results.length + 1,
+      id: idStart + results.length,
       coords: r.coords,
       distance: r.distance,
       ascent: r.ascent,
@@ -441,7 +450,7 @@ export async function generateRoutes(client, opts) {
   };
 
   // Bilan des essais : sert à expliquer à l'utilisateur pourquoi rien n'est sorti.
-  const stats = { tried: 0, noLoop: 0, tooFar: 0, overloaded: 0, offline: 0, isolated: 0, other: 0, relaxed: false };
+  const stats = { tried: 0, duplicates: 0, noLoop: 0, tooFar: 0, overloaded: 0, offline: 0, isolated: 0, other: 0, relaxed: false };
   let fatal = false;
   let netFails = 0;
 
@@ -467,11 +476,10 @@ export async function generateRoutes(client, opts) {
     }));
     const extra = relaxed ? { maxOverlap: RELAXED_OVERLAP, maxRelError: 0.6, attempts: 4 } : {};
     let next = 0;
-    let finished = 0;
-    onProgress({ done: 0, total: nJobs });
+    onProgress({ done: results.length, total: count });
 
     const worker = async () => {
-      while (!fatal && !(signal && signal.aborted)) {
+      while (!fatal && !(signal && signal.aborted) && results.length < count) {
         const i = next++;
         if (i >= nJobs) return;
         const job = jobs[i];
@@ -481,7 +489,14 @@ export async function generateRoutes(client, opts) {
           const s = order[(job.startIdx + k) % order.length];
           stats.tried++;
           try {
-            const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng, ...extra });
+            // Plus on a déjà essayé, plus les formes de boucles sont variées.
+            const variety = Math.min(1, 0.35 + (i / Math.max(1, count)) * 0.4);
+            const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng, variety, ...extra });
+            if (r && (results.some((x) => isDuplicate(r.coords, x.coords)) || existing.some((c) => isDuplicate(r.coords, c)))) {
+              stats.duplicates++; // quasi identique à une variante déjà trouvée : on tente un autre départ / sens
+              continue;
+            }
+            if (r && results.length >= count) break; // un autre calcul parallèle a déjà comblé le quota
             if (r) {
               netFails = 0;
               const flags = [];
@@ -510,18 +525,17 @@ export async function generateRoutes(client, opts) {
             errors.push(e);
           }
         }
-        finished++;
-        onProgress({ done: finished, total: nJobs });
+        onProgress({ done: Math.min(results.length, count), total: count });
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, nJobs) }, worker));
   };
 
-  await pass(false, count);
+  await pass(false, Math.ceil(count * 1.8));
   // Rien (ou presque) de convenable : deuxième chance, plus souple, plutôt que de laisser l'écran vide.
   if (results.length < Math.min(2, count) && !fatal && !(signal && signal.aborted)) {
     stats.relaxed = true;
-    await pass(true, count);
+    await pass(true, Math.ceil(count * 1.4));
   }
   return { routes: results, errors, stats };
 }
