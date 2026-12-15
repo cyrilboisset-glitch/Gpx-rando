@@ -230,18 +230,22 @@ export function resample(pts, step = 20) {
   let nextAt = 0;
   for (let i = 0; i < pts.length; i++) {
     if (i === 0) {
-      out.push({ lat: pts[0].lat, lon: pts[0].lon, s: 0 });
+      out.push({ lat: pts[0].lat, lon: pts[0].lon, s: 0, ...(typeof pts[0].ele === 'number' ? { ele: pts[0].ele } : {}) });
       nextAt = step;
       continue;
     }
     const seg = distance(pts[i - 1], pts[i]);
     while (seg > 0 && acc + seg >= nextAt) {
       const t = (nextAt - acc) / seg;
-      out.push({
+      const e1 = pts[i - 1].ele;
+      const e2 = pts[i].ele;
+      const q = {
         lat: pts[i - 1].lat + (pts[i].lat - pts[i - 1].lat) * t,
         lon: pts[i - 1].lon + (pts[i].lon - pts[i - 1].lon) * t,
         s: nextAt,
-      });
+      };
+      if (typeof e1 === 'number' && typeof e2 === 'number') q.ele = e1 + (e2 - e1) * t;
+      out.push(q);
       nextAt += step;
     }
     acc += seg;
@@ -293,6 +297,48 @@ export function overlapFraction(pts, { tol = 25, gap = 400, nearEnds = 150, step
     if (hit) over++;
   }
   return counted ? over / counted : 0;
+}
+
+/**
+ * Supprime les « branches » : portions parcourues à l'aller puis au retour sur le même chemin
+ * (antenne vers un point de passage en impasse). Le tracé est d'abord clairsemé (`spacing` m),
+ * puis on annule tout retour sur ses pas d'au moins `confirm` points consécutifs (les épingles
+ * à cheveux, dont les deux branches sont brèves, ne sont donc pas touchées).
+ * Renvoie { coords, removed } (removed = longueur retirée en mètres, aller seul).
+ */
+export function removeSpurs(coords, { tol = 10, spacing = 8, confirm = 4 } = {}) {
+  if (coords.length < 4) return { coords, removed: 0 };
+  // Rééchantillonnage régulier : l'aller et le retour d'une même branche se retrouvent à moins de
+  // `spacing` m l'un de l'autre quel que soit le décalage de phase.
+  const thin = resample(coords, spacing);
+  const lastC = coords[coords.length - 1];
+  const tail = thin[thin.length - 1];
+  if (distance(tail, lastC) > 1) thin.push({ lat: lastC.lat, lon: lastC.lon, ...(typeof lastC.ele === 'number' ? { ele: lastC.ele } : {}) });
+
+  const out = [];
+  let removed = 0;
+  let inRetrace = false;
+  const confirmed = (i, n) => {
+    for (let m = 0; m < confirm; m++) {
+      if (i + m >= thin.length || n - 2 - m < 0) return false;
+      if (distance(thin[i + m], out[n - 2 - m]) > tol) return false;
+    }
+    return true;
+  };
+  for (let i = 0; i < thin.length; i++) {
+    const p = thin[i];
+    const n = out.length;
+    const back = n >= 2 && distance(p, out[n - 2]) <= tol;
+    if (back && (inRetrace || confirmed(i, n))) {
+      removed += distance(out[n - 1], out[n - 2]);
+      out.pop();
+      inRetrace = true;
+      continue;
+    }
+    inRetrace = false;
+    out.push(p);
+  }
+  return removed > 0 ? { coords: out, removed } : { coords, removed: 0 };
 }
 
 /**

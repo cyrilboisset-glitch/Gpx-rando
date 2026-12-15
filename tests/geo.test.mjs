@@ -99,3 +99,40 @@ test('resample & nogosAlong', () => {
   assert.ok(n.every((c) => c.radius === 50));
   assert.ok(nogosAlong(Array.from({ length: 2001 }, (_, i) => destination({ lat: 45, lon: 6 }, 90, i * 10)), { max: 45 }).length <= 45);
 });
+
+import { removeSpurs } from '../js/geo.js';
+
+test('removeSpurs : retire une antenne aller-retour, garde le reste', () => {
+  const o = { lat: 45, lon: 6 };
+  const along = (b, from, n, step) => Array.from({ length: n }, (_, i) => destination(from, b, (i + 1) * step));
+  const a = [o, ...along(90, o, 60, 10)]; // 600 m vers l'est
+  const J = a[a.length - 1];
+  const spurOut = along(0, J, 30, 10); // antenne de 300 m vers le nord
+  const spurBack = spurOut.slice(0, -1).reverse().concat([J]);
+  const rest = along(90, J, 60, 10); // suite vers l'est
+  const coords = [...a, ...spurOut, ...spurBack, ...rest].map((p, i) => ({ ...p, ele: 100 + i }));
+  const before = pathLength(coords);
+  const r = removeSpurs(coords);
+  const after = pathLength(r.coords);
+  assert.ok(Math.abs(before - after - 600) < 40, `retiré ${before - after}`);
+  assert.ok(Math.abs(r.removed - 300) < 30, String(r.removed));
+  assert.ok(r.coords.every((p) => typeof p.ele === 'number'), 'altitudes conservées');
+  assert.ok(Math.abs(after - 1200) < 40);
+});
+
+test('removeSpurs : épingles à cheveux et boucles intactes', () => {
+  const o = { lat: 45, lon: 6 };
+  const leg = (from, b, n) => Array.from({ length: n }, (_, i) => destination(from, b, i * 10));
+  // lacets : branches de 120 m espacées de 40 m
+  let pts = [];
+  let p = o;
+  for (let k = 0; k < 4; k++) {
+    const l = leg(p, k % 2 ? 270 : 90, 13);
+    pts = pts.concat(l);
+    p = destination(l[l.length - 1], 0, 40);
+  }
+  const r = removeSpurs(pts);
+  assert.equal(r.removed, 0);
+  const circle = Array.from({ length: 181 }, (_, i) => destination(o, i * 2, 1500));
+  assert.equal(removeSpurs(circle).removed, 0);
+});

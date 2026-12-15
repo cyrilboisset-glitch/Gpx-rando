@@ -27,13 +27,14 @@ import { drawProfile } from './profile.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.3 · vraies boucles';
+const APP_VERSION = 'v0.4 · design et déploiement';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
 
 const TYPE_NAMES = { loop: 'Boucle', 'out-back': 'Aller-retour', ab: 'Trajet A → B' };
-const TYPE_ICONS = { loop: '⟳', 'out-back': '⇄', ab: '→' };
+const TYPE_ICON = { loop: 'i-loop', 'out-back': 'i-outback', ab: 'i-ab' };
+const icon = (name) => `<svg class="ic"><use href="#${name}"/></svg>`;
 
 // ------------------------------------------------------------------ Carte
 const mapApi = createMap($('map'), { layer: S.layer, view: S.view });
@@ -459,7 +460,6 @@ async function generate() {
   variants = [];
   selectedId = null;
   $('routeList').innerHTML = '';
-  $('detail').innerHTML = '';
   showView('results');
   setSheet('half');
   setGenBar('Recherche des points de départ…', 0.04);
@@ -557,69 +557,119 @@ $('btnBack').addEventListener('click', () => {
 });
 
 // ------------------------------------------------------------------- Résultats
-function renderList() {
-  $('listTitle').hidden = variants.length === 0;
-  $('listTitle').textContent = `Tous les itinéraires (${variants.length})`;
-  const ul = $('routeList');
-  ul.innerHTML = '';
-  variants.forEach((v) => {
-    const li = document.createElement('li');
-    li.setAttribute('role', 'option');
-    li.dataset.id = v.id;
-    li.setAttribute('aria-selected', String(v.id === selectedId));
-    li.innerHTML = `
-      <span class="swatch" style="background:${ROUTE_COLORS[(v.id - 1) % ROUTE_COLORS.length]}"></span>
-      <div class="main">
-        <b>${TYPE_ICONS[v.type]} ${TYPE_NAMES[v.type]} · ${formatKm(v.distance)}</b>
-        <span>D+ ${v.ascent} m · ${formatDuration(v.duration)}${v.startLabel ? ' · ' + esc(v.startLabel) : ''}</span>
-      </div>
-      ${v.flags.length ? '<span class="warn" aria-label="Hors contraintes">⚠</span>' : ''}`;
-    li.addEventListener('click', () => select(v.id));
-    ul.appendChild(li);
-  });
-}
+// Chaque itinéraire est une carte qui se déploie au toucher (détails, profil, export).
+const colorOf = (v) => ROUTE_COLORS[(v.id - 1) % ROUTE_COLORS.length];
 
 function esc(s) {
   return String(s).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
 }
 
-function select(id, { fit = false } = {}) {
-  selectedId = id;
-  const v = variants.find((x) => x.id === id);
-  if (!v) return;
-  mapApi.setRoutes(variants, id, (pickedId) => select(pickedId));
-  mapApi.setSelectedEnds(v);
-  if (fit) mapApi.fitRoutes(variants);
-  document.querySelectorAll('#routeList li').forEach((li) => {
-    li.setAttribute('aria-selected', String(Number(li.dataset.id) === id));
-  });
-  renderDetail(v);
+function cardHtml(v, expanded) {
+  const meta = `
+    <i>${icon('i-up')}${v.ascent} m</i>
+    <i>${icon('i-clock')}${formatDuration(v.duration)}</i>
+    ${v.flags.length ? `<i class="warn">${icon('i-warn')}hors critères</i>` : ''}`;
+  let body = '';
+  if (expanded) {
+    const nav = `https://www.google.com/maps/dir/?api=1&destination=${v.start.lat.toFixed(6)},${v.start.lon.toFixed(6)}&travelmode=driving`;
+    const quality =
+      v.type === 'loop' && typeof v.overlap === 'number'
+        ? `<br>Vraie boucle : ${Math.round(v.overlap * 100)} % de chemin repris`
+        : v.type === 'out-back'
+          ? '<br>Aller-retour par le même chemin'
+          : '';
+    body = `
+      <div class="rc-body">
+        <div class="stats">
+          <div class="stat"><b>${formatKm(v.distance)}</b><span>Distance</span></div>
+          <div class="stat"><b>+${v.ascent}</b><span>D+ (m)</span></div>
+          <div class="stat"><b>−${v.descent}</b><span>D− (m)</span></div>
+          <div class="stat"><b>${formatDuration(v.duration)}</b><span>Durée</span></div>
+        </div>
+        <p class="start-line">${icon('i-pin')}<span>Départ : <b>${esc(v.startLabel || fmtCoord(v.start))}</b>
+          <a href="${nav}" target="_blank" rel="noopener">${icon('i-nav')}Y aller</a>${quality}</span></p>
+        ${v.flags.map((f) => `<p class="note">${icon('i-warn')}<span>${esc(f)}</span></p>`).join('')}
+        <p class="profile-title">Profil altimétrique</p>
+        <canvas class="profile"></canvas>
+        <div class="rc-actions">
+          <button class="btn" type="button" data-act="dl">${icon('i-download')}Télécharger</button>
+          <button class="btn primary" type="button" data-act="share">${icon('i-share')}Partager</button>
+        </div>
+      </div>`;
+  }
+  return `
+    <button class="rc-head" type="button" aria-label="${TYPE_NAMES[v.type]} ${formatKm(v.distance)}">
+      <span class="rc-ico">${icon(TYPE_ICON[v.type])}</span>
+      <span class="rc-main">
+        <span class="rc-title">${TYPE_NAMES[v.type]} <span>${formatKm(v.distance)}</span></span>
+        <span class="rc-meta">${meta}</span>
+      </span>
+      <span class="rc-chev">${icon('i-chevron')}</span>
+    </button>${body}`;
 }
 
-function renderDetail(v) {
-  const box = $('detail');
-  const color = ROUTE_COLORS[(v.id - 1) % ROUTE_COLORS.length];
-  const nav = `https://www.google.com/maps/dir/?api=1&destination=${v.start.lat.toFixed(6)},${v.start.lon.toFixed(6)}&travelmode=driving`;
-  box.innerHTML = `
-    <div class="stats">
-      <div class="stat"><b>${formatKm(v.distance)}</b><span>distance</span></div>
-      <div class="stat"><b>+${v.ascent} m</b><span>dénivelé +</span></div>
-      <div class="stat"><b>−${v.descent} m</b><span>dénivelé −</span></div>
-      <div class="stat"><b>${formatDuration(v.duration)}</b><span>durée</span></div>
-    </div>
-    <p class="start-line">${TYPE_ICONS[v.type]} ${TYPE_NAMES[v.type]} · Départ : <b>${esc(v.startLabel || fmtCoord(v.start))}</b>
-      · <a href="${nav}" target="_blank" rel="noopener">🧭 Y aller</a>
-      ${v.type === 'loop' && typeof v.overlap === 'number' ? `<br>Vraie boucle : ${Math.round(v.overlap * 100)} % de chemin repris` : ''}</p>
-    ${v.flags.map((f) => `<p class="note">⚠ ${f}</p>`).join('')}
-    <p class="profile-title">Profil altimétrique — touche le graphique pour suivre le tracé</p>
-    <canvas id="profile" class="profile"></canvas>`;
+function renderList() {
   clearProfileCursor();
-  requestAnimationFrame(() => {
-    clearProfileCursor = drawProfile($('profile'), v.coords, {
-      color,
-      onHover: (i) => mapApi.setHover(i == null ? null : v.coords[i]),
-    });
+  const title = $('listTitle');
+  title.hidden = variants.length === 0;
+  title.textContent = `${variants.length} itinéraire${variants.length > 1 ? 's' : ''} · touche-en un pour le déplier`;
+  const ul = $('routeList');
+  ul.innerHTML = '';
+  variants.forEach((v) => {
+    const expanded = v.id === selectedId;
+    const li = document.createElement('li');
+    li.className = 'rc';
+    li.dataset.id = v.id;
+    li.style.setProperty('--rc', colorOf(v));
+    li.setAttribute('aria-expanded', String(expanded));
+    li.innerHTML = cardHtml(v, expanded);
+    li.querySelector('.rc-head').addEventListener('click', () => toggle(v.id));
+    if (expanded) {
+      li.querySelector('[data-act="dl"]').addEventListener('click', () => downloadGpx(v));
+      li.querySelector('[data-act="share"]').addEventListener('click', () => shareGpx(v));
+    }
+    ul.appendChild(li);
   });
+  const sel = variants.find((v) => v.id === selectedId);
+  if (sel) {
+    const canvas = ul.querySelector('li[aria-expanded="true"] canvas');
+    requestAnimationFrame(() => {
+      clearProfileCursor = drawProfile(canvas, sel.coords, {
+        color: colorOf(sel),
+        onHover: (i) => mapApi.setHover(i == null ? null : sel.coords[i]),
+      });
+    });
+  }
+}
+
+/** Touche sur une carte : la déplie (et cadre la carte dessus) ; une 2e touche la replie. */
+function toggle(id) {
+  if (id === selectedId) {
+    selectedId = null;
+    mapApi.setRoutes(variants, null, (pid) => select(pid, { scroll: true }));
+    mapApi.setSelectedEnds(null);
+    mapApi.setHover(null);
+    renderList();
+    mapApi.fitRoutes(variants);
+  } else {
+    select(id, { fitOne: true, scroll: true });
+  }
+}
+
+function select(id, { fit = false, fitOne = false, scroll = false } = {}) {
+  const v = variants.find((x) => x.id === id);
+  if (!v) return;
+  selectedId = id;
+  mapApi.setRoutes(variants, id, (pid) => select(pid, { scroll: true }));
+  mapApi.setSelectedEnds(v);
+  if (fit) mapApi.fitRoutes(variants);
+  if (fitOne) mapApi.fitRoutes([v]);
+  renderList();
+  if (scroll) {
+    const li = $('routeList').querySelector(`li[data-id="${id}"]`);
+    // Après la mise en page : on amène la carte dépliée en haut de la feuille.
+    requestAnimationFrame(() => li && li.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+  }
 }
 
 // ------------------------------------------------------------------------ GPX
@@ -692,10 +742,6 @@ async function shareGpx(v) {
   downloadGpx(v);
   toast('Partage direct indisponible : le fichier a été téléchargé.');
 }
-
-const selectedVariant = () => variants.find((x) => x.id === selectedId);
-$('btnDownload').addEventListener('click', () => selectedVariant() && downloadGpx(selectedVariant()));
-$('btnShare').addEventListener('click', () => selectedVariant() && shareGpx(selectedVariant()));
 
 // ---------------------------------------------------------------------- Réglages
 $('btnSettings').addEventListener('click', () => {

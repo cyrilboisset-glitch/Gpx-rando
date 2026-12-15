@@ -9,6 +9,8 @@ import { cumulativeDistances, elevationRange } from './geo.js';
  * @param {(i:number|null)=>void} [opts.onHover]  indice du point survolé (null = fin)
  */
 export function drawProfile(canvas, coords, { color = '#2e7d32', onHover } = {}) {
+  // Canvas détaché ou masqué (liste réaffichée entre-temps) : rien à dessiner.
+  if (!canvas || !canvas.isConnected || !canvas.clientWidth || !canvas.clientHeight) return () => {};
   const range = elevationRange(coords);
   const ctx = canvas.getContext('2d');
   const dpr = window.devicePixelRatio || 1;
@@ -23,7 +25,7 @@ export function drawProfile(canvas, coords, { color = '#2e7d32', onHover } = {})
   const total = cum[cum.length - 1] || 1;
 
   if (!range) {
-    ctx.fillStyle = '#6b7280';
+    ctx.fillStyle = '#6b7a72';
     ctx.font = '13px system-ui, sans-serif';
     ctx.fillText('Altitudes indisponibles', 8, cssH / 2);
     return () => {};
@@ -44,8 +46,8 @@ export function drawProfile(canvas, coords, { color = '#2e7d32', onHover } = {})
   const y = (e) => padT + (1 - (e - lo) / (hi - lo)) * h;
 
   // Grille + axes
-  ctx.strokeStyle = '#e5e7eb';
-  ctx.fillStyle = '#6b7280';
+  ctx.strokeStyle = '#dfe6e2';
+  ctx.fillStyle = '#6b7a72';
   ctx.font = '11px system-ui, sans-serif';
   ctx.lineWidth = 1;
   ctx.textAlign = 'right';

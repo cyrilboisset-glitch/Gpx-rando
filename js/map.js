@@ -36,14 +36,17 @@ export const BASE_LAYERS = {
 };
 
 // Couleurs des variantes (lisibles sur fond topo)
-export const ROUTE_COLORS = ['#d81b60', '#1e88e5', '#fb8c00', '#8e24aa', '#00897b', '#6d4c41'];
+export const ROUTE_COLORS = [
+  '#c2185b', '#1565c0', '#e65100', '#6a1b9a', '#00796b', '#5d4037',
+  '#455a64', '#9e9d24', '#ad1457', '#0277bd', '#d84315', '#4527a0',
+];
 
 const dot = (cls, label) =>
   L.divIcon({
     className: '',
     html: `<div class="pin ${cls}"><span>${label}</span></div>`,
-    iconSize: [34, 34],
-    iconAnchor: [17, 17],
+    iconSize: [30, 30],
+    iconAnchor: [15, 15],
   });
 
 export function createMap(el, { layer = 'topo', view = null } = {}) {
@@ -166,11 +169,11 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
       zoneLayer.clearLayers();
       if (!zone) return;
       const style = {
-        color: '#2e7d32',
+        color: '#1c6b47',
         weight: 2,
         dashArray: '8 6',
-        fillColor: '#2e7d32',
-        fillOpacity: 0.07,
+        fillColor: '#1c6b47',
+        fillOpacity: 0.06,
         interactive: false,
       };
       if (zone.kind === 'circle') {
@@ -204,14 +207,15 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
         const selected = v.id === selectedId;
         const casing = L.polyline(latlngs, {
           color: '#fff',
-          weight: selected ? 9 : 0,
-          opacity: 0.9,
+          weight: selected ? 9 : 6,
+          opacity: selected ? 0.95 : 0.7,
           interactive: false,
         }).addTo(routeLayer);
         const line = L.polyline(latlngs, {
           color,
-          weight: selected ? 5 : 4,
-          opacity: selected ? 1 : 0.55,
+          weight: selected ? 5 : 3.5,
+          opacity: selected ? 1 : 0.7,
+          lineJoin: 'round',
         }).addTo(routeLayer);
         line.on('click', (e) => {
           L.DomEvent.stopPropagation(e);

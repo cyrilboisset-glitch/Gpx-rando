@@ -9,6 +9,8 @@ import {
   nogosAlong,
   outsideFraction,
   overlapFraction,
+  pathLength,
+  removeSpurs,
   rayExit,
 } from './geo.js';
 
@@ -55,6 +57,7 @@ export function explainError(err) {
 
 function classify(status, text) {
   const t = text.toLowerCase();
+  if (t.includes('retry later') || t.includes('too many requests')) return 'busy';
   if (t.includes('island')) return 'island';
   if (t.includes('watchdog') || t.includes('timeout') || t.includes('timed out')) return 'timeout';
   if (t.includes('datafile') || t.includes('.rd5') || (t.includes('not found') && t.includes('data')))
@@ -189,8 +192,19 @@ export function loopWaypoints(start, brg, diam, wobble = [0, 0, 0]) {
   return [100, 180, 260].map((off, i) => destination(centre, wrap360(a0 + off), r * (1 + wobble[i])));
 }
 
+/** Retire les branches en aller-retour d'un tracé et recalcule distance / dénivelé. */
+export function cleanRoute(r) {
+  const { coords, removed } = removeSpurs(r.coords);
+  if (!removed) return { ...r, spurs: 0 };
+  // Tracé quasi entièrement « replié » (aller-retour complet) : ce n'est pas une branche, on le laisse
+  // tel quel pour que le contrôle de recouvrement le rejette ou le recalcule.
+  if (pathLength(coords) < 0.5 * pathLength(r.coords)) return { ...r, spurs: 0 };
+  const { ascent, descent } = ascentDescent(coords);
+  return { ...r, coords, distance: pathLength(coords), ascent, descent, spurs: removed };
+}
+
 /** Une vraie boucle ne repasse (presque) jamais au même endroit : au-delà, c'est un « têtard ». */
-export const MAX_LOOP_OVERLAP = 0.12;
+export const MAX_LOOP_OVERLAP = 0.08;
 
 /**
  * Une boucle dans la direction `brg`.
@@ -210,13 +224,13 @@ export async function buildLoop(client, { start, zone, target, brg, rng = Math.r
   let best = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const wps = loopWaypoints(start, brg, diam, wobble).map((p) => pullIntoZone(zone, start, p));
-    let r = await client.route([start, ...wps, start]);
+    let r = cleanRoute(await client.route([start, ...wps, start]));
     let overlap = overlapFraction(r.coords);
     if (overlap > MAX_LOOP_OVERLAP) {
       const r2 = await twoStageLoop(client, start, wps);
       if (r2) {
         const o2 = overlapFraction(r2.coords);
-        if (o2 < overlap) {
+        if (o2 < overlap || (o2 <= MAX_LOOP_OVERLAP && overlap > MAX_LOOP_OVERLAP)) {
           r = r2;
           overlap = o2;
         }
@@ -261,9 +275,7 @@ async function twoStageLoop(client, start, wps) {
     if (e instanceof RouteError && ['network', 'nodata', 'noprofile'].includes(e.code)) throw e;
     return null;
   }
-  const coords = out.coords.concat(back.coords.slice(1));
-  const { ascent, descent } = ascentDescent(coords);
-  return { coords, distance: out.distance + back.distance, ascent, descent };
+  return cleanRoute({ coords: out.coords.concat(back.coords.slice(1)), distance: out.distance + back.distance });
 }
 
 /** Écarte les tracés très éloignés de la distance visée (départ mal situé sur le réseau, etc.). */
@@ -315,7 +327,7 @@ export async function buildAB(client, { start, zone, target, brg, tolerance = 0.
   let best = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const end = pullIntoZone(zone, start, destination(start, brg, d));
-    const r = await client.route([start, end]);
+    const r = cleanRoute(await client.route([start, end]));
     const out = outsideFraction(zone, r.coords, 150);
     if (out > 0.02) {
       d *= 0.8;
