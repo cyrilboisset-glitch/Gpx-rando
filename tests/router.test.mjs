@@ -209,3 +209,48 @@ test('génération : un échec isolé (timeout) n’empêche pas les autres vari
   assert.equal(errors[0].code, 'timeout');
   assert.ok(routes.length >= 3);
 });
+
+import { buildLoop, loopWaypoints, MAX_LOOP_OVERLAP } from '../js/router.js';
+import { overlapFraction } from '../js/geo.js';
+
+test('têtard détecté puis corrigé : le retour est recalculé en évitant l’aller', async () => {
+  const seg = (a, b, n = 40) => Array.from({ length: n + 1 }, (_, i) => ({ lat: a.lat + ((b.lat - a.lat) * i) / n, lon: a.lon + ((b.lon - a.lon) * i) / n, ele: 300 }));
+  const len = (c) => c.slice(1).reduce((s, p, i) => s + distance(c[i], p), 0);
+  const calls = [];
+  const client = {
+    async route(wps, alt, opts = {}) {
+      calls.push({ n: wps.length, nogos: opts.nogos ? opts.nogos.length : 0 });
+      let coords;
+      if (opts.nogos) { // retour : p2 → p3 → départ, tracé propre
+        coords = wps.slice(1).reduce((acc, p, i) => acc.concat(seg(wps[i], p).slice(i ? 1 : 0)), []);
+      } else if (wps.length === 5) { // tracé direct = têtard : revient par le même chemin
+        const out = seg(wps[0], wps[1]).concat(seg(wps[1], wps[2]).slice(1));
+        coords = out.concat(out.slice(0, -1).reverse());
+      } else { // aller seul (départ → p1 → p2)
+        coords = seg(wps[0], wps[1]).concat(seg(wps[1], wps[2]).slice(1));
+      }
+      return { coords, distance: len(coords), ascent: 0, descent: 0 };
+    },
+  };
+  const zone = { kind: 'circle', center: start, radius: 20000 };
+  const r = await buildLoop(client, { start, zone, target: 12000, brg: 30, rng: () => 0.5, tolerance: 0.5 });
+  assert.ok(r, 'une boucle est obtenue');
+  assert.ok(r.overlap <= MAX_LOOP_OVERLAP, `recouvrement ${r.overlap}`);
+  assert.ok(overlapFraction(r.coords) <= MAX_LOOP_OVERLAP);
+  assert.ok(calls.some((c) => c.nogos > 0), 'le retour a été calculé avec des zones d’exclusion');
+});
+
+test('têtard impossible à corriger : départ abandonné (null)', async () => {
+  const client = {
+    async route(wps, alt, opts = {}) {
+      if (opts.nogos) throw new RouteError('pas de chemin', { code: 'noroute' });
+      const out = [wps[0], wps[1], wps[2]];
+      const coords = out.concat(out.slice(0, -1).reverse());
+      const pts = [];
+      for (let i = 1; i < coords.length; i++) for (let k = 0; k < 60; k++) pts.push({ lat: coords[i - 1].lat + ((coords[i].lat - coords[i - 1].lat) * k) / 60, lon: coords[i - 1].lon + ((coords[i].lon - coords[i - 1].lon) * k) / 60 });
+      return { coords: pts, distance: 12000, ascent: 0, descent: 0 };
+    },
+  };
+  const r = await buildLoop(client, { start, zone: { kind: 'circle', center: start, radius: 20000 }, target: 12000, brg: 0, rng: () => 0.5 });
+  assert.equal(r, null);
+});

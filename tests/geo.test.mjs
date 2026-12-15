@@ -70,3 +70,32 @@ test('durée (Naismith) et formats', () => {
   assert.equal(formatDuration(25 * 60), '25 min');
   assert.equal(formatKm(12345), '12,3 km');
 });
+
+import { overlapFraction, nogosAlong, resample } from '../js/geo.js';
+
+test('overlapFraction : cercle ≈ 0, aller-retour ≈ 1, têtard élevé', () => {
+  const o = { lat: 45, lon: 6 };
+  const circle = Array.from({ length: 181 }, (_, i) => destination(o, i * 2, 1500));
+  assert.ok(overlapFraction(circle) < 0.03, String(overlapFraction(circle)));
+  const line = Array.from({ length: 101 }, (_, i) => destination(o, 90, i * 50)); // 5 km
+  const ab = line.concat(line.slice(0, -1).reverse());
+  assert.ok(overlapFraction(ab) > 0.9, String(overlapFraction(ab)));
+  // têtard : 3 km d'accès aller-retour + boucle de 1,5 km de rayon au bout
+  const stem = Array.from({ length: 61 }, (_, i) => destination(o, 90, i * 50));
+  const end = stem[stem.length - 1];
+  const loop = Array.from({ length: 181 }, (_, i) => destination(destination(end, 90, 1500), 270 + i * 2, 1500));
+  const tadpole = stem.concat(loop, stem.slice(0, -1).reverse());
+  const t = overlapFraction(tadpole);
+  assert.ok(t > 0.3, String(t));
+  assert.ok(overlapFraction(circle) < t / 5);
+});
+
+test('resample & nogosAlong', () => {
+  const line = Array.from({ length: 11 }, (_, i) => destination({ lat: 45, lon: 6 }, 90, i * 100));
+  const r = resample(line, 20);
+  assert.ok(r.length >= 50 && r.length <= 52, String(r.length));
+  const n = nogosAlong(line, { step: 100, keep: [line[0]], keepRadius: 150 });
+  assert.ok(n.length >= 8 && n.length <= 10, String(n.length));
+  assert.ok(n.every((c) => c.radius === 50));
+  assert.ok(nogosAlong(Array.from({ length: 2001 }, (_, i) => destination({ lat: 45, lon: 6 }, 90, i * 10)), { max: 45 }).length <= 45);
+});

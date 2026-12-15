@@ -6,7 +6,9 @@ import {
   distance,
   estimateDuration,
   inZone,
+  nogosAlong,
   outsideFraction,
+  overlapFraction,
   rayExit,
 } from './geo.js';
 
@@ -88,10 +90,10 @@ export function createBRouterClient({
     });
 
   // Le serveur public tue parfois une requête (watchdog) ou sature : on relance après une pause.
-  async function withRetry(waypoints, alt, profile) {
+  async function withRetry(waypoints, alt, profile, nogos) {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await once(waypoints, alt, profile);
+        return await once(waypoints, alt, profile, nogos);
       } catch (e) {
         const transient = e instanceof RouteError && (e.code === 'timeout' || e.code === 'busy');
         if (!transient || attempt >= retries) throw e;
@@ -100,9 +102,9 @@ export function createBRouterClient({
     }
   }
 
-  async function once(waypoints, alt, profile) {
+  async function once(waypoints, alt, profile, nogos) {
     const lonlats = waypoints.map((p) => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join('|');
-    const url = `${baseUrl}?lonlats=${lonlats}&profile=${encodeURIComponent(profile)}&alternativeidx=${alt}&format=geojson`;
+    const url = `${baseUrl}?lonlats=${lonlats}&profile=${encodeURIComponent(profile)}&alternativeidx=${alt}&format=geojson${nogosParam(nogos)}`;
     let res;
     try {
       res = await fetchImpl(url, { signal });
@@ -132,13 +134,13 @@ export function createBRouterClient({
     get profile() {
       return profiles[Math.min(profileIdx, profiles.length - 1)];
     },
-    async route(waypoints, alt = 0) {
+    async route(waypoints, alt = 0, { nogos } = {}) {
       let lastErr;
       for (;;) {
         const idx = profileIdx;
         if (idx >= profiles.length) throw lastErr || new RouteError('aucun profil', { code: 'noprofile' });
         try {
-          const coords = await withRetry(waypoints, alt, profiles[idx]);
+          const coords = await withRetry(waypoints, alt, profiles[idx], nogos);
           const { ascent, descent } = ascentDescent(coords);
           return { coords, distance: lengthOf(coords), ascent, descent };
         } catch (e) {
@@ -151,6 +153,12 @@ export function createBRouterClient({
       }
     },
   };
+}
+
+/** Paramètre BRouter `nogos=lon,lat,rayon|…` (zones à ne pas traverser). */
+function nogosParam(nogos) {
+  if (!nogos || !nogos.length) return '';
+  return '&nogos=' + nogos.map((c) => `${c.lon.toFixed(5)},${c.lat.toFixed(5)},${Math.round(c.radius)}`).join('|');
 }
 
 function lengthOf(coords) {
@@ -181,10 +189,16 @@ export function loopWaypoints(start, brg, diam, wobble = [0, 0, 0]) {
   return [100, 180, 260].map((off, i) => destination(centre, wrap360(a0 + off), r * (1 + wobble[i])));
 }
 
+/** Une vraie boucle ne repasse (presque) jamais au même endroit : au-delà, c'est un « têtard ». */
+export const MAX_LOOP_OVERLAP = 0.12;
+
 /**
- * Une boucle dans la direction `brg` : ajuste itérativement le diamètre pour viser
- * la distance cible tout en restant dans la zone.
- * Retourne { coords, distance, ascent, descent, waypoints } ou null.
+ * Une boucle dans la direction `brg`.
+ *  1. tracé direct départ → p1 → p2 → p3 → départ ;
+ *  2. s'il repasse par les mêmes chemins (têtard), on le recalcule en deux temps : l'aller
+ *     (départ → p1 → p2), puis le retour (p2 → p3 → départ) avec interdiction de reprendre l'aller.
+ * On ajuste le diamètre pour viser la distance cible tout en restant dans la zone.
+ * Retourne { coords, distance, ascent, descent, waypoints, overlap } ou null.
  */
 export async function buildLoop(client, { start, zone, target, brg, rng = Math.random, tolerance = 0.15 }) {
   const wobble = [0, 1, 2].map(() => (rng() - 0.5) * 0.24);
@@ -196,19 +210,60 @@ export async function buildLoop(client, { start, zone, target, brg, rng = Math.r
   let best = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const wps = loopWaypoints(start, brg, diam, wobble).map((p) => pullIntoZone(zone, start, p));
-    const r = await client.route([start, ...wps, start]);
+    let r = await client.route([start, ...wps, start]);
+    let overlap = overlapFraction(r.coords);
+    if (overlap > MAX_LOOP_OVERLAP) {
+      const r2 = await twoStageLoop(client, start, wps);
+      if (r2) {
+        const o2 = overlapFraction(r2.coords);
+        if (o2 < overlap) {
+          r = r2;
+          overlap = o2;
+        }
+      }
+    }
     // Le tracé réel peut déborder légèrement de la zone (tolérance de 150 m).
     const out = outsideFraction(zone, r.coords, 150);
     if (out > 0.02) {
       diam *= 0.8;
       continue;
     }
+    if (overlap > MAX_LOOP_OVERLAP) {
+      // Toujours un têtard : on change la forme (diamètre) avant d'abandonner ce départ.
+      diam *= attempt % 2 ? 1.25 : 0.8;
+      continue;
+    }
     const rel = Math.abs(r.distance - target) / target;
-    if (!best || rel < best.rel) best = { ...r, waypoints: wps, rel };
+    if (!best || rel < best.rel) best = { ...r, waypoints: wps, rel, overlap };
     if (rel <= tolerance) break;
     diam = Math.min(diam * clamp(target / r.distance, 0.6, 1.6), cap);
   }
   return acceptable(best);
+}
+
+/** Aller (départ → p1 → p2) puis retour (p2 → p3 → départ) sans reprendre l'aller. */
+async function twoStageLoop(client, start, wps) {
+  const [p1, p2, p3] = wps;
+  let out;
+  try {
+    out = await client.route([start, p1, p2]);
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
+    return null;
+  }
+  const nogos = nogosAlong(out.coords, { keep: [start, p2] });
+  let back;
+  try {
+    back = await client.route([p2, p3, start], 0, { nogos });
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
+    // Pas d'autre chemin de retour que l'aller : ce départ ne permet pas de vraie boucle ici.
+    if (e instanceof RouteError && ['network', 'nodata', 'noprofile'].includes(e.code)) throw e;
+    return null;
+  }
+  const coords = out.coords.concat(back.coords.slice(1));
+  const { ascent, descent } = ascentDescent(coords);
+  return { coords, distance: out.distance + back.distance, ascent, descent };
 }
 
 /** Écarte les tracés très éloignés de la distance visée (départ mal situé sur le réseau, etc.). */
@@ -362,7 +417,7 @@ export async function generateRoutes(client, opts) {
         try {
           const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng });
           if (r) {
-            push(r, { type: job.type, start: { lat: s.lat, lon: s.lon }, startLabel: labelOf(s), bearing: Math.round(job.brg) });
+            push(r, { type: job.type, start: { lat: s.lat, lon: s.lon }, startLabel: labelOf(s), bearing: Math.round(job.brg), overlap: r.overlap });
             break;
           }
         } catch (e) {

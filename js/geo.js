@@ -221,6 +221,94 @@ export function simplify(pts, toleranceM) {
   return pts.filter((_, i) => keep[i]);
 }
 
+// ------------------------------------------------------------- Recouvrement
+
+/** Rééchantillonne un tracé tous les `step` mètres → [{lat, lon, s}] (s = distance cumulée). */
+export function resample(pts, step = 20) {
+  const out = [];
+  let acc = 0;
+  let nextAt = 0;
+  for (let i = 0; i < pts.length; i++) {
+    if (i === 0) {
+      out.push({ lat: pts[0].lat, lon: pts[0].lon, s: 0 });
+      nextAt = step;
+      continue;
+    }
+    const seg = distance(pts[i - 1], pts[i]);
+    while (seg > 0 && acc + seg >= nextAt) {
+      const t = (nextAt - acc) / seg;
+      out.push({
+        lat: pts[i - 1].lat + (pts[i].lat - pts[i - 1].lat) * t,
+        lon: pts[i - 1].lon + (pts[i].lon - pts[i - 1].lon) * t,
+        s: nextAt,
+      });
+      nextAt += step;
+    }
+    acc += seg;
+  }
+  return out;
+}
+
+/**
+ * Part (0..1) du tracé qui repasse au même endroit qu'une portion éloignée de plus de `gap` mètres
+ * le long du parcours. ~0 pour une vraie boucle, élevée pour un « têtard » ou un aller-retour.
+ * Les abords du départ / de l'arrivée (`nearEnds` m) sont ignorés : on y passe forcément deux fois.
+ */
+export function overlapFraction(pts, { tol = 25, gap = 400, nearEnds = 150, step = 20 } = {}) {
+  const rs = resample(pts, step);
+  if (rs.length < 3) return 0;
+  const lat0 = rs[0].lat;
+  const kx = M_PER_DEG_LAT * Math.cos(rad(lat0));
+  const X = rs.map((p) => p.lon * kx);
+  const Y = rs.map((p) => p.lat * M_PER_DEG_LAT);
+  const cell = tol;
+  const grid = new Map();
+  const key = (cx, cy) => cx * 100003 + cy;
+  rs.forEach((_, i) => {
+    const k = key(Math.floor(X[i] / cell), Math.floor(Y[i] / cell));
+    (grid.get(k) || grid.set(k, []).get(k)).push(i);
+  });
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  let counted = 0;
+  let over = 0;
+  for (let i = 0; i < rs.length; i++) {
+    if (distance(rs[i], first) < nearEnds || distance(rs[i], last) < nearEnds) continue;
+    counted++;
+    const cx = Math.floor(X[i] / cell);
+    const cy = Math.floor(Y[i] / cell);
+    let hit = false;
+    for (let dx = -1; dx <= 1 && !hit; dx++) {
+      for (let dy = -1; dy <= 1 && !hit; dy++) {
+        const list = grid.get(key(cx + dx, cy + dy));
+        if (!list) continue;
+        for (const j of list) {
+          if (Math.abs(rs[j].s - rs[i].s) > gap && Math.hypot(X[i] - X[j], Y[i] - Y[j]) <= tol) {
+            hit = true;
+            break;
+          }
+        }
+      }
+    }
+    if (hit) over++;
+  }
+  return counted ? over / counted : 0;
+}
+
+/**
+ * Zones d'exclusion (cercles) le long d'un tracé, pour interdire à BRouter de le reprendre.
+ * Renvoie [{lat, lon, radius}] ; on saute les abords des points `keep` (départ, jonction).
+ */
+export function nogosAlong(pts, { step = 160, radius = 50, keep = [], keepRadius = 350, max = 45 } = {}) {
+  let rs = resample(pts, step);
+  rs = rs.filter((p) => !keep.some((k) => distance(p, k) < keepRadius));
+  if (rs.length > max) {
+    const f = rs.length / max;
+    rs = Array.from({ length: max }, (_, i) => rs[Math.floor(i * f)]);
+  }
+  return rs.map((p) => ({ lat: p.lat, lon: p.lon, radius }));
+}
+
 // ------------------------------------------------------------- Durée & mise en forme
 
 /**

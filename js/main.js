@@ -27,7 +27,7 @@ import { drawProfile } from './profile.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.2 · zone automatique';
+const APP_VERSION = 'v0.3 · vraies boucles';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -608,7 +608,8 @@ function renderDetail(v) {
       <div class="stat"><b>${formatDuration(v.duration)}</b><span>durée</span></div>
     </div>
     <p class="start-line">${TYPE_ICONS[v.type]} ${TYPE_NAMES[v.type]} · Départ : <b>${esc(v.startLabel || fmtCoord(v.start))}</b>
-      · <a href="${nav}" target="_blank" rel="noopener">🧭 Y aller</a></p>
+      · <a href="${nav}" target="_blank" rel="noopener">🧭 Y aller</a>
+      ${v.type === 'loop' && typeof v.overlap === 'number' ? `<br>Vraie boucle : ${Math.round(v.overlap * 100)} % de chemin repris` : ''}</p>
     ${v.flags.map((f) => `<p class="note">⚠ ${f}</p>`).join('')}
     <p class="profile-title">Profil altimétrique — touche le graphique pour suivre le tracé</p>
     <canvas id="profile" class="profile"></canvas>`;
