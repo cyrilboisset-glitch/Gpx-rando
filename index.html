@@ -29,6 +29,7 @@
     <symbol id="i-nav" viewBox="0 0 24 24"><path d="M12 3 4.8 20 12 16l7.2 4L12 3Z"/></symbol>
     <symbol id="i-loop" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 13.6-5.7L20 8.6M20 4v4.6h-4.6M20 12a8 8 0 0 1-13.6 5.7L4 15.4M4 20v-4.6h4.6"/></symbol>
     <symbol id="i-outback" viewBox="0 0 24 24"><path d="M4 8h16m0 0-3.2-3.2M20 8l-3.2 3.2M20 16H4m0 0 3.2-3.2M4 16l3.2 3.2"/></symbol>
+    <symbol id="i-draw" viewBox="0 0 24 24"><path d="M4 20l4.2-1 10-10a2 2 0 0 0 0-2.8l-.4-.4a2 2 0 0 0-2.8 0l-10 10z"/><path d="M13.5 7.5l3 3"/></symbol>
     <symbol id="i-ab" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="6" r="2.2"/><path d="M8.2 18H13a3 3 0 0 0 0-6h-2a3 3 0 0 1 0-6h4.8"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 9.5 5 5 5-5"/></symbol>
@@ -44,6 +45,22 @@
 
 <div id="app">
   <div id="map" aria-label="Carte"></div>
+
+  <!-- Barre de dessin d'un parcours personnel -->
+  <div id="drawBar" class="drawbar" hidden>
+    <div class="dstats"><b id="dKm">0 km</b><span id="dUp">D+ 0 m</span><span id="dMsg">Touche la carte pour poser le départ</span></div>
+    <div class="dtools">
+      <button id="dUndo" type="button"><svg class="ic"><use href="#i-back"/></svg>Annuler</button>
+      <button id="dMode" type="button" aria-pressed="false"><svg class="ic"><use href="#i-draw"/></svg><span>Sur sentiers</span></button>
+      <button id="dLoop" type="button"><svg class="ic"><use href="#i-loop"/></svg>Boucler</button>
+      <button id="dBack" type="button"><svg class="ic"><use href="#i-outback"/></svg>Retour</button>
+      <button id="dClear" type="button"><svg class="ic"><use href="#i-close"/></svg>Effacer</button>
+    </div>
+    <div class="dact">
+      <button id="dCancel" class="btn" type="button">Quitter</button>
+      <button id="dDone" class="btn primary" type="button">Terminer et voir la fiche</button>
+    </div>
+  </div>
 
   <!-- Consigne affichée pendant un choix sur la carte -->
   <div id="hint" class="hint" role="status" hidden>
@@ -184,6 +201,7 @@
 
         <p id="formError" class="error" role="alert" hidden></p>
         <button id="btnGenerate" class="btn primary big" type="button">Trouver des itinéraires</button>
+        <button id="btnDraw" class="btn big" type="button"><svg class="ic"><use href="#i-draw"/></svg>Tracer mon propre parcours</button>
         <p class="foot">Routage BRouter · départs Overpass · météo Open-Meteo · altitudes IGN · données © OpenStreetMap</p>
       </div>
 

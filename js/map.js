@@ -73,6 +73,7 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
   const zoneLayer = L.layerGroup().addTo(map);
   const routeLayer = L.layerGroup().addTo(map);
   const markerLayer = L.layerGroup().addTo(map);
+  const draftLayer = L.layerGroup().addTo(map);
   const selLayer = L.layerGroup().addTo(map);
   let startMarker = null;
   let centerMarker = null;
@@ -266,6 +267,27 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
         interactive: false,
         icon: L.divIcon({ className: 'hiker', html: `<span>${label || ''}</span>`, iconSize: [34, 34], iconAnchor: [17, 17] }),
       }).addTo(markerLayer);
+    },
+    /** Tracé en cours de dessin : segments [{pts:[{lat,lon}], pending, straight}] et points posés (déplaçables). */
+    setDraft(points, segs, onDrag) {
+      draftLayer.clearLayers();
+      for (const sg of segs) {
+        if (!sg.pts || sg.pts.length < 2) continue;
+        L.polyline(sg.pts.map((q) => [q.lat, q.lon]), {
+          color: '#c2410c', weight: 5, opacity: sg.pending ? 0.5 : 0.95, lineCap: 'round',
+          dashArray: sg.pending || sg.straight ? '1 9' : null, interactive: false,
+        }).addTo(draftLayer);
+      }
+      points.forEach((q, i) => {
+        if (i > 0 && q === points[0]) return; // boucle fermée : l'arrivée est confondue avec le départ
+        const cls = 'dpt' + (i === 0 ? ' first' : '') + (i === points.length - 1 && i > 0 ? ' last' : '');
+        const m = L.marker([q.lat, q.lon], {
+          draggable: true,
+          icon: L.divIcon({ className: cls, html: `<span>${i === 0 ? 'D' : i + 1}</span>`, iconSize: [30, 30], iconAnchor: [15, 15] }),
+        });
+        m.on('dragend', (e) => onDrag && onDrag(i, { lat: e.target.getLatLng().lat, lon: e.target.getLatLng().lng }));
+        m.addTo(draftLayer);
+      });
     },
     setHover(p) {
       if (hoverMarker) {

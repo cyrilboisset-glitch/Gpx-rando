@@ -11,6 +11,7 @@ Sans serveur payant : tout tourne dans le navigateur, le routage utilise BRouter
 | 2 | Profil BRouter « rando calme » (envoyé au serveur), curseur de tranquillité, revêtement Auto / Goudron / Terre / Mixte, répartition dur / stabilisé / terre, score de calme, tracé coloré, altitudes IGN, pentes raides | **fait** |
 | 3 | Météo à l'heure de passage tous les 500 m (Open-Meteo, Météo-France), indice de boue, mode Auto, alertes, meilleure heure de départ, curseur d'heure, graphique, cache hors ligne | **fait** |
 | 1+ | Se rendre au départ en voiture : boutons Waze et Google Maps sur chaque itinéraire | **fait** |
+| 2+ | Tracer son propre parcours : points posés sur la carte, tronçons qui suivent les chemins (ou ligne droite), boucler, retour, déplacer un point, fiche complète (calme, météo, profil) et export GPX | **fait** |
 | 4 | 10–20 variantes, dédoublonnage, filtres et tri, finitions | à faire |
 
 ## Utiliser sur le téléphone

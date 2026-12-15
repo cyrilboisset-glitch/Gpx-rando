@@ -5,8 +5,11 @@ import { createMap, ROUTE_COLORS, BASE_LAYERS } from './map.js';
 import { loadSettings, saveSettings } from './store.js';
 import {
   LEVELS,
+  ascentDescent,
   cumulativeDistances,
   destination,
+  distance,
+  pathLength,
   estimateDuration,
   formatDuration,
   formatKm,
@@ -24,6 +27,7 @@ import {
   generateRoutes,
   zoneTooSmall,
 } from './router.js';
+import { analyzeRoute } from './analysis.js';
 import { findStartCandidates, gridCandidates, pickSpread } from './overpass.js';
 import { buildGpx, gpxFileName } from './gpx.js';
 import { drawProfile } from './profile.js';
@@ -39,13 +43,13 @@ import { drawWeatherChart } from './wxchart.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.5 · parcours calmes, revêtement et météo';
+const APP_VERSION = 'v0.6 · tracé personnel';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
 
-const TYPE_NAMES = { loop: 'Boucle', 'out-back': 'Aller-retour', ab: 'Trajet A → B' };
-const TYPE_ICON = { loop: 'i-loop', 'out-back': 'i-outback', ab: 'i-ab' };
+const TYPE_NAMES = { loop: 'Boucle', 'out-back': 'Aller-retour', ab: 'Trajet A → B', custom: 'Mon tracé' };
+const TYPE_ICON = { loop: 'i-loop', 'out-back': 'i-outback', ab: 'i-ab', custom: 'i-draw' };
 const icon = (name) => `<svg class="ic"><use href="#${name}"/></svg>`;
 
 // ------------------------------------------------------------------ Carte
@@ -346,6 +350,8 @@ mapApi.onTap((p) => {
     leaveMode();
     refreshForm();
     refreshMapOverlays();
+  } else if (mode === 'draw') {
+    addDrawPoint(p);
   } else if (mode === 'rect1') {
     rectCorner = p;
     mapApi.setCorner(p);
@@ -515,7 +521,7 @@ async function generate() {
   // Vue résultats tout de suite : les variantes s'affichent au fur et à mesure.
   mapApi.clearRoutes();
   clearProfileCursor();
-  variants = [];
+  variants = variants.filter((x) => x.type === 'custom'); // mes tracés personnels restent
   selectedId = null;
   $('routeList').innerHTML = '';
   showView('results');
@@ -581,7 +587,7 @@ async function generate() {
           }
           variants.push(v);
           renderList();
-          if (variants.length === 1) select(v.id, { fit: true });
+          if (variants.filter((x) => x.type !== 'custom').length === 1) select(v.id, { fit: true });
           else mapApi.setRoutes(variants, selectedId, (id) => select(id));
         },
       });
@@ -632,7 +638,7 @@ function finishResults(target, errors) {
     toast(`${variants.length} itinéraire${variants.length > 1 ? 's' : ''} trouvé${variants.length > 1 ? 's' : ''} sur ${S.count} visés.`, { ms: 5000 });
   }
 }
-const score = (v, target) => (v.type === 'ab' ? 0.5 * Math.abs(v.distance - target) : Math.abs(v.distance - target)) + (v.flags.length ? 1e6 : 0);
+const score = (v, target) => v.type === 'custom' ? -1e9 : (v.type === 'ab' ? 0.5 * Math.abs(v.distance - target) : Math.abs(v.distance - target)) + (v.flags.length ? 1e6 : 0);
 
 $('btnGenerate').addEventListener('click', generate);
 $('btnRegen').addEventListener('click', generate);
@@ -642,7 +648,7 @@ $('btnBack').addEventListener('click', () => {
   // On retire les anciens tracés de la carte pour ne pas les confondre avec une nouvelle zone.
   mapApi.clearRoutes();
   clearProfileCursor();
-  variants = [];
+  variants = variants.filter((x) => x.type === 'custom');
   selectedId = null;
   $('mudBanner').hidden = true;
   showView('form');
@@ -697,6 +703,7 @@ function cardHtml(v, expanded) {
         ${slopeLine(v)}
         <canvas class="wxchart" hidden></canvas>
         <div class="rc-actions">
+          ${v.type === 'custom' ? `<button class="btn" type="button" data-act="edit">${icon('i-draw')}Modifier</button>` : ''}
           <button class="btn" type="button" data-act="dl">${icon('i-download')}Télécharger</button>
           <button class="btn primary" type="button" data-act="share">${icon('i-share')}Partager</button>
         </div>
@@ -734,6 +741,8 @@ function renderList() {
         const b = e.target.closest('button[data-mode]');
         if (b && !b.disabled) setColorMode(b.dataset.mode);
       });
+      const ed = li.querySelector('[data-act="edit"]');
+      if (ed) ed.addEventListener('click', () => startDraw(v));
       li.querySelector('[data-act="dl"]').addEventListener('click', () => downloadGpx(v));
       li.querySelector('[data-act="share"]').addEventListener('click', () => shareGpx(v));
     }
@@ -798,6 +807,9 @@ function makeGpx(v) {
   if (v.type === 'ab') {
     waypoints.push({ ...first, name: startName, sym: 'Flag, Green' });
     waypoints.push({ ...last, name: 'Arrivée', sym: 'Flag, Red' });
+  } else if (v.type === 'custom') {
+    waypoints.push({ ...first, name: v.closed ? 'Départ / arrivée' : 'Départ', sym: 'Flag, Green' });
+    if (!v.closed) waypoints.push({ ...last, name: 'Arrivée', sym: 'Flag, Red' });
   } else if (v.type === 'out-back') {
     waypoints.push({ ...first, name: startName + ' (aller-retour)', sym: 'Flag, Green' });
     const turn = v.waypoints[0];
@@ -808,7 +820,7 @@ function makeGpx(v) {
   const desc =
     `${formatKm(v.distance)}, D+ ${v.ascent} m, D- ${v.descent} m, ` +
     `durée estimée ${formatDuration(v.duration)} (${LEVELS[S.level].label.toLowerCase()}). ` +
-    'Généré par Rando Calme — données © OpenStreetMap.';
+    (v.type === 'custom' ? 'Tracé personnel créé avec Rando Calme — données © OpenStreetMap.' : 'Généré par Rando Calme — données © OpenStreetMap.');
   const xml = buildGpx({ name, desc, coords: v.coords, waypoints, time: today });
   const stamp = today.toISOString().slice(0, 10);
   return {
@@ -1220,6 +1232,232 @@ function renderWxBox(v) {
   requestAnimationFrame(() => drawWeatherChart(chart, wx.ws, total, { onHover: (p) => mapApi.setHover(p) }));
 }
 const wxModelName = () => 'Météo-France (AROME / ARPEGE) via Open-Meteo';
+
+// ------------------------------------------------- Tracer son propre parcours
+// On pose des points sur la carte ; entre deux points l'appli suit les chemins (BRouter) ou trace une
+// ligne droite selon le mode. Le résultat devient une fiche comme les autres (calme, météo, GPX).
+let draw = null; // { pts, segs:[{a, b, coords, straight, pending}], straight, ctl, client, warned, editId }
+const drawBusy = () => draw && draw.segs.some((sg) => sg.pending);
+
+function straightCoords(a, b) {
+  const n = Math.max(1, Math.ceil(distance(a, b) / 40));
+  return Array.from({ length: n + 1 }, (_, i) => ({ lat: a.lat + ((b.lat - a.lat) * i) / n, lon: a.lon + ((b.lon - a.lon) * i) / n }));
+}
+
+function getDrawClient() {
+  if (draw.client) return draw.client;
+  // Profil « rando calme » déjà envoyé au serveur lors d'une recherche : on le réutilise ; sinon profils standard.
+  const popts = { quiet: S.quiet, hard: S.surface === 'hard' ? 100 : S.surface === 'soil' ? 0 : S.surface === 'mixed' ? S.mixHard : mudState ? mudState.hardShare : null, wet: !!(mudState && mudState.wet), level: S.level };
+  const hit = profStore()[profKey(popts)];
+  const custom = hit && Date.now() - hit.t < 6 * 3600000 ? hit.id : null;
+  const std = S.profile && DEFAULT_PROFILES.includes(S.profile) ? [S.profile, ...DEFAULT_PROFILES.filter((p) => p !== S.profile)] : DEFAULT_PROFILES;
+  draw.client = createBRouterClient({
+    baseUrl: S.brouterUrl || DEFAULT_BROUTER_URL,
+    profiles: custom ? [custom, ...std] : std,
+    signal: draw.ctl.signal,
+    retries: 1,
+    retryDelay: 1200,
+  });
+  return draw.client;
+}
+
+function startDraw(variant = null) {
+  if (abortCtl) abortCtl.abort();
+  draw = { pts: [], segs: [], straight: false, ctl: new AbortController(), client: null, warned: false, editId: null };
+  if (variant && variant.draw) {
+    draw.editId = variant.id;
+    draw.pts = variant.draw.pts.map((p) => ({ ...p }));
+    draw.segs = variant.draw.segs.map((sg, i) => ({ a: draw.pts[i], b: draw.pts[i + 1], coords: sg.coords, straight: sg.straight, pending: false }));
+  }
+  if (!mode) sheetBeforePick = sheetState;
+  mode = 'draw';
+  $('hint').hidden = true;
+  $('drawBar').hidden = false;
+  document.body.classList.add('drawing');
+  setSheet('min');
+  mapApi.clearRoutes();
+  mapApi.setSelectedEnds(null);
+  if (draw.pts.length) mapApi.fitRoutes([{ coords: draw.segs.flatMap((sg) => sg.coords) }]);
+  renderDraft();
+}
+
+function leaveDraw({ restore = true } = {}) {
+  if (!draw) return;
+  draw.ctl.abort();
+  draw = null;
+  mode = null;
+  $('drawBar').hidden = true;
+  document.body.classList.remove('drawing');
+  mapApi.setDraft([], [], null);
+  setSheet(sheetBeforePick === 'min' ? 'half' : sheetBeforePick);
+  if (restore && variants.length) mapApi.setRoutes(variants, selectedId, (pid) => select(pid, { scroll: true }));
+}
+
+function draftCoords() {
+  const out = [];
+  for (const sg of draw.segs) out.push(...(out.length ? sg.coords.slice(1) : sg.coords));
+  return out;
+}
+
+function renderDraft() {
+  if (!draw) return;
+  mapApi.setDraft(draw.pts, draw.segs.map((sg) => ({ pts: sg.coords, pending: sg.pending, straight: sg.straight })), onDraftDrag);
+  const c = draftCoords();
+  const km = c.length > 1 ? pathLength(c) : 0;
+  const { ascent } = ascentDescent(c);
+  $('dKm').textContent = formatKm(km);
+  $('dUp').textContent = `D+ ${ascent} m`;
+  const n = draw.pts.length;
+  $('dMsg').textContent = drawBusy()
+    ? 'Calcul du chemin…'
+    : n === 0 ? 'Touche la carte pour poser le départ'
+    : n === 1 ? 'Touche pour ajouter le point suivant'
+    : `${n} points · glisse un point pour le déplacer`;
+  $('dUndo').disabled = n === 0;
+  $('dClear').disabled = n === 0;
+  $('dLoop').disabled = n < 2 || draw.pts[0] === draw.pts[n - 1];
+  $('dBack').disabled = n < 2;
+  $('dDone').disabled = n < 2;
+  const mb = $('dMode');
+  mb.setAttribute('aria-pressed', String(draw.straight));
+  mb.querySelector('span').textContent = draw.straight ? 'Ligne droite' : 'Sur sentiers';
+}
+
+async function routeSegment(i) {
+  const sg = draw.segs[i];
+  const [a, b] = [sg.a, sg.b];
+  sg.pending = true;
+  sg.coords = straightCoords(a, b);
+  renderDraft();
+  let coords = null;
+  if (!sg.straight) {
+    try {
+      const r = await getDrawClient().route([a, b]);
+      coords = r.coords;
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      if (draw && !draw.warned) {
+        draw.warned = true;
+        toast('Pas de chemin trouvé entre ces points : ligne droite à la place.', { ms: 5000 });
+      }
+      sg.straight = true; // repli : ligne droite
+    }
+  }
+  if (!draw || draw.segs[i] !== sg || sg.a !== a || sg.b !== b) return; // annulé ou déplacé entre-temps
+  if (coords) {
+    // Raccord exact sur les points posés (BRouter les ramène au chemin le plus proche).
+    sg.coords = coords;
+  } else {
+    sg.coords = straightCoords(a, b);
+  }
+  sg.pending = false;
+  renderDraft();
+}
+
+function addDrawPoint(p) {
+  const n = draw.pts.length;
+  draw.pts.push(p);
+  if (n > 0) {
+    draw.segs.push({ a: draw.pts[n - 1], b: p, coords: [], straight: draw.straight, pending: true });
+    routeSegment(draw.segs.length - 1);
+  } else renderDraft();
+}
+
+function onDraftDrag(i, p) {
+  if (!draw) return;
+  const old = draw.pts[i];
+  const np = { lat: p.lat, lon: p.lon };
+  // Un point de boucle fermée est partagé par le départ et l'arrivée : on les déplace ensemble.
+  draw.pts = draw.pts.map((q) => (q === old ? np : q));
+  draw.segs.forEach((sg, k) => {
+    if (sg.a !== old && sg.b !== old) return;
+    if (sg.a === old) sg.a = np;
+    if (sg.b === old) sg.b = np;
+    routeSegment(k);
+  });
+  renderDraft();
+}
+
+$('btnDraw').addEventListener('click', () => startDraw());
+$('dCancel').addEventListener('click', () => leaveDraw());
+$('dUndo').addEventListener('click', () => {
+  if (!draw || !draw.pts.length) return;
+  const last = draw.pts.pop();
+  if (draw.segs.length && draw.segs[draw.segs.length - 1].b === last) draw.segs.pop();
+  renderDraft();
+});
+$('dClear').addEventListener('click', () => {
+  if (!draw) return;
+  draw.pts = [];
+  draw.segs = [];
+  renderDraft();
+});
+$('dMode').addEventListener('click', () => {
+  if (!draw) return;
+  draw.straight = !draw.straight;
+  toast(draw.straight ? 'Ligne droite : les prochains tronçons ne suivent pas les chemins.' : 'Sur sentiers : les prochains tronçons suivent les chemins.', { ms: 2500 });
+  renderDraft();
+});
+$('dLoop').addEventListener('click', () => {
+  if (!draw || draw.pts.length < 2) return;
+  addDrawPoint(draw.pts[0]); // même objet : on reconnaît la boucle fermée
+});
+$('dBack').addEventListener('click', () => {
+  // Retour par le même chemin : on rejoue les tronçons à l'envers (sans nouveau calcul).
+  if (!draw || draw.pts.length < 2 || drawBusy()) return;
+  const n = draw.segs.length;
+  for (let k = n - 1; k >= 0; k--) {
+    const sg = draw.segs[k];
+    const dest = draw.pts[k];
+    const from = draw.pts[draw.pts.length - 1];
+    const target = { lat: dest.lat, lon: dest.lon };
+    draw.pts.push(target);
+    draw.segs.push({ a: from, b: target, coords: sg.coords.slice().reverse(), straight: sg.straight, pending: false });
+  }
+  renderDraft();
+});
+$('dDone').addEventListener('click', finishDraw);
+
+function finishDraw() {
+  if (!draw || draw.pts.length < 2) return toast('Pose au moins deux points.');
+  if (drawBusy()) return toast('Calcul du chemin en cours : patiente un instant.');
+  const coords = draftCoords().map((c) => ({ ...c }));
+  // Altitudes manquantes (lignes droites) : on reprend la dernière connue ; l'IGN corrigera ensuite.
+  let known = coords.find((c) => typeof c.ele === 'number');
+  for (const c of coords) {
+    if (typeof c.ele === 'number') known = c;
+    else if (known) c.ele = known.ele;
+  }
+  const { ascent, descent } = ascentDescent(coords);
+  const distanceM = pathLength(coords);
+  const closed = distance(coords[0], coords[coords.length - 1]) < 100;
+  const customs = variants.filter((x) => x.type === 'custom');
+  const id = draw.editId ?? 1000 + customs.length + 1 + Math.max(0, ...customs.map((x) => x.id - 1000));
+  const v = {
+    id,
+    type: 'custom',
+    coords,
+    distance: distanceM,
+    ascent,
+    descent,
+    duration: estimateDuration(distanceM, ascent, S.level),
+    waypoints: [],
+    flags: [],
+    analysis: analyzeRoute(coords),
+    start: { lat: coords[0].lat, lon: coords[0].lon },
+    startLabel: 'Départ de mon tracé',
+    closed,
+    draw: { pts: draw.pts.map((p) => ({ ...p })), segs: draw.segs.map((sg) => ({ coords: sg.coords, straight: sg.straight })) },
+  };
+  const idx = variants.findIndex((x) => x.id === id);
+  if (idx >= 0) variants[idx] = v;
+  else variants.unshift(v);
+  leaveDraw({ restore: false });
+  setGenBar(null);
+  showView('results');
+  setSheet('half');
+  select(id, { fitOne: true, scroll: true });
+}
 
 // ---------------------------------------------------------------------- Réglages
 $('btnSettings').addEventListener('click', () => {
