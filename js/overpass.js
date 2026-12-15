@@ -18,7 +18,7 @@ const KINDS = {
 export function buildQuery(zone) {
   const [[s, w], [n, e]] = zoneBounds(zone);
   const bb = `${s.toFixed(5)},${w.toFixed(5)},${n.toFixed(5)},${e.toFixed(5)}`;
-  return `[out:json][timeout:25];
+  return `[out:json][timeout:15];
 (
   node["highway"="trailhead"](${bb});
   node["amenity"="parking"]["access"!~"private|no|customers"](${bb});
@@ -145,7 +145,7 @@ export async function findStartCandidates(zone, {
   endpoints = OVERPASS_ENDPOINTS,
   storage = typeof localStorage !== 'undefined' ? localStorage : null,
   signal,
-  timeoutMs = 25000,
+  timeoutMs = 12000,
   rng = Math.random,
 } = {}) {
   const cached = readCache(zone, storage);

@@ -254,3 +254,39 @@ test('têtard impossible à corriger : départ abandonné (null)', async () => {
   const r = await buildLoop(client, { start, zone: { kind: 'circle', center: start, radius: 20000 }, target: 12000, brg: 0, rng: () => 0.5 });
   assert.equal(r, null);
 });
+
+import { steer, cleanRoute, explainEmpty } from '../js/router.js';
+import { rayExit } from '../js/geo.js';
+
+test('steer : un départ au bord de la zone est tourné vers l’intérieur', () => {
+  const zone = { kind: 'circle', center: { lat: 45, lon: 6 }, radius: 8000 };
+  const edge = destination(zone.center, 90, 7000); // près du bord est
+  const b = steer(zone, edge, 90, 3000); // vers l'est : presque pas de place
+  assert.ok(rayExit(zone, edge, b) >= 3000);
+  assert.equal(steer(zone, zone.center, 40, 3000), 40); // assez de place : direction inchangée
+});
+
+test('cleanRoute renseigne toujours D+ / D- (tracé assemblé sans dénivelé)', () => {
+  const coords = Array.from({ length: 30 }, (_, i) => ({ lat: 45 + i * 0.001, lon: 6, ele: 300 + i * 5 }));
+  const r = cleanRoute({ coords });
+  assert.ok(r.ascent > 100);
+  assert.ok(r.distance > 3000);
+  assert.equal(typeof r.descent, 'number');
+});
+
+test('génération : tout échoue → bilan expliqué, jamais d’écran muet', async () => {
+  const client = { async route() { throw new RouteError('x', { code: 'noroute' }); } };
+  const zone = { kind: 'circle', center: start, radius: 8000 };
+  const { routes, stats, errors } = await generateRoutes(client, { types: ['loop', 'out-back'], starts: [start, { lat: 45.01, lon: 6.01 }], zone, distMin: 10, distMax: 14, count: 4 });
+  assert.equal(routes.length, 0);
+  assert.ok(stats.tried > 0 && stats.relaxed === true);
+  assert.match(explainEmpty(stats, errors), /essais/);
+});
+
+test('génération : serveur saturé partout → message « saturé »', async () => {
+  const client = { async route() { throw new RouteError('x', { code: 'timeout' }); } };
+  const zone = { kind: 'circle', center: start, radius: 8000 };
+  const { routes, stats, errors } = await generateRoutes(client, { types: ['loop'], starts: [start], zone, distMin: 10, distMax: 14, count: 3 });
+  assert.equal(routes.length, 0);
+  assert.match(explainEmpty(stats, errors), /saturé/);
+});

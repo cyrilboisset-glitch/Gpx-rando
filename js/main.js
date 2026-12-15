@@ -18,16 +18,17 @@ import {
   DEFAULT_PROFILES,
   createBRouterClient,
   explainError,
+  explainEmpty,
   generateRoutes,
   zoneTooSmall,
 } from './router.js';
-import { findStartCandidates, pickSpread } from './overpass.js';
+import { findStartCandidates, gridCandidates, pickSpread } from './overpass.js';
 import { buildGpx, gpxFileName } from './gpx.js';
 import { drawProfile } from './profile.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.4.1 · Waze et Maps';
+const APP_VERSION = 'v0.4.2 · recherche renforcée';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -467,49 +468,53 @@ async function generate() {
   try {
     // 1. Points de départ
     let starts;
-    let note = '';
+    let source = 'imposé';
     if (S.start) {
       starts = [{ ...S.start, label: 'Départ imposé' }];
     } else {
-      const { candidates, source } = await findStartCandidates(zone, { signal: ctl.signal });
-      starts = pickSpread(candidates, Math.max(S.count, 8));
+      const found = await findStartCandidates(zone, { signal: ctl.signal });
+      source = found.source;
+      starts = pickSpread(found.candidates, Math.max(S.count, 8));
       if (source === 'grille') {
-        note = 'Départs choisis au hasard dans la zone (parkings indisponibles) — vérifie l’accès sur la carte.';
+        toast('Départs choisis au hasard dans la zone (parkings indisponibles) — vérifie l’accès sur la carte.', { ms: 6000 });
       }
     }
-    if (note) toast(note, { ms: 6000 });
 
     // 2. Itinéraires
-    const { routes, errors } = await generateRoutes(client, {
-      types: S.types,
-      starts,
-      zone,
-      distMin: S.distMin,
-      distMax: S.distMax,
-      ascMin: S.ascMin,
-      ascMax: S.ascMax,
-      level: S.level,
-      count: S.count,
-      signal: ctl.signal,
-      onProgress: ({ done, total }) => {
-        setGenBar(`${done} / ${total} itinéraires calculés…`, done / total);
-      },
-      onRoute: (v) => {
-        variants.push(v);
-        renderList();
-        if (variants.length === 1) select(v.id, { fit: true });
-        else mapApi.setRoutes(variants, selectedId, (id) => select(id));
-      },
-    });
+    const run = (list) =>
+      generateRoutes(client, {
+        types: S.types,
+        starts: list,
+        zone,
+        distMin: S.distMin,
+        distMax: S.distMax,
+        ascMin: S.ascMin,
+        ascMax: S.ascMax,
+        level: S.level,
+        count: S.count,
+        signal: ctl.signal,
+        onProgress: ({ done, total }) => {
+          setGenBar(`${done} / ${total} itinéraires calculés…`, done / total);
+        },
+        onRoute: (v) => {
+          variants.push(v);
+          renderList();
+          if (variants.length === 1) select(v.id, { fit: true });
+          else mapApi.setRoutes(variants, selectedId, (id) => select(id));
+        },
+      });
+    let { routes, errors, stats } = await run(starts);
+    // Les parkings trouvés ne mènent à rien (impasses, hors réseau) : on retente avec des points répartis dans la zone.
+    if (!routes.length && !S.start && source !== 'grille' && !ctl.signal.aborted) {
+      setGenBar('Autres points de départ…', 0.05);
+      toast('Aucun parcours depuis les parkings : essai avec d’autres points de la zone.', { ms: 4000 });
+      ({ routes, errors, stats } = await run(pickSpread(gridCandidates(zone, 24), 8)));
+    }
     S.profile = client.profile;
     persist();
     if (!routes.length) {
       showView('form');
-      formError(
-        errors.length
-          ? explainError(errors[0])
-          : 'Aucun itinéraire trouvé dans cette zone avec ces contraintes. Essaie une zone plus grande ou une distance plus courte.'
-      );
+      formError(explainEmpty(stats, errors));
       return;
     }
     finishResults(target, errors);

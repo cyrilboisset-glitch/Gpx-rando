@@ -77,8 +77,8 @@ export function createBRouterClient({
   profiles = DEFAULT_PROFILES,
   fetchImpl = (...a) => fetch(...a),
   signal,
-  retries = 2,
-  retryDelay = 1500,
+  retries = 3,
+  retryDelay = 2000,
 } = {}) {
   let profileIdx = 0;
   const sleep = (ms) =>
@@ -175,6 +175,26 @@ function lengthOf(coords) {
 const wrap360 = (a) => ((a % 360) + 360) % 360;
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
+/**
+ * Oriente un tracé vers l'intérieur de la zone : si la direction demandée sort trop vite de la zone
+ * (départ près du bord), on tourne par pas de 45° jusqu'à trouver assez de place.
+ */
+export function steer(zone, start, brg, need) {
+  let best = brg;
+  let bestRoom = rayExit(zone, start, brg);
+  if (bestRoom >= need) return brg;
+  for (const off of [45, -45, 90, -90, 135, -135, 180]) {
+    const b = wrap360(brg + off);
+    const room = rayExit(zone, start, b);
+    if (room >= need) return b;
+    if (room > bestRoom) {
+      best = b;
+      bestRoom = room;
+    }
+  }
+  return best;
+}
+
 /** Ramène un point dans la zone en le rapprochant du départ. */
 function pullIntoZone(zone, start, p) {
   let q = p;
@@ -193,7 +213,11 @@ export function loopWaypoints(start, brg, diam, wobble = [0, 0, 0]) {
 }
 
 /** Retire les branches en aller-retour d'un tracé et recalcule distance / dénivelé. */
-export function cleanRoute(r) {
+export function cleanRoute(input) {
+  // D+ / D- et distance toujours présents (un tracé assemblé en deux temps n'en a pas encore).
+  const r = input.ascent === undefined
+    ? { ...input, ...ascentDescent(input.coords), distance: input.distance ?? pathLength(input.coords) }
+    : input;
   const { coords, removed } = removeSpurs(r.coords);
   if (!removed) return { ...r, spurs: 0 };
   // Tracé quasi entièrement « replié » (aller-retour complet) : ce n'est pas une branche, on le laisse
@@ -205,6 +229,8 @@ export function cleanRoute(r) {
 
 /** Une vraie boucle ne repasse (presque) jamais au même endroit : au-delà, c'est un « têtard ». */
 export const MAX_LOOP_OVERLAP = 0.08;
+/** Seuil de la 2e chance, quand aucune boucle franche n'a été trouvée. */
+const RELAXED_OVERLAP = 0.25;
 
 /**
  * Une boucle dans la direction `brg`.
@@ -214,23 +240,27 @@ export const MAX_LOOP_OVERLAP = 0.08;
  * On ajuste le diamètre pour viser la distance cible tout en restant dans la zone.
  * Retourne { coords, distance, ascent, descent, waypoints, overlap } ou null.
  */
-export async function buildLoop(client, { start, zone, target, brg, rng = Math.random, tolerance = 0.15 }) {
+export async function buildLoop(client, {
+  start, zone, target, brg, rng = Math.random, tolerance = 0.15,
+  maxOverlap = MAX_LOOP_OVERLAP, maxRelError = MAX_REL_ERROR, attempts = 3,
+}) {
   const wobble = [0, 1, 2].map(() => (rng() - 0.5) * 0.24);
+  brg = steer(zone, start, brg, target / (Math.PI * DETOUR) / 0.85);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.85;
   let diam = Math.min(target / (Math.PI * DETOUR), cap);
   if (diam < 300) return null;
 
   let best = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const wps = loopWaypoints(start, brg, diam, wobble).map((p) => pullIntoZone(zone, start, p));
     let r = cleanRoute(await client.route([start, ...wps, start]));
     let overlap = overlapFraction(r.coords);
-    if (overlap > MAX_LOOP_OVERLAP) {
+    if (overlap > maxOverlap) {
       const r2 = await twoStageLoop(client, start, wps);
       if (r2) {
         const o2 = overlapFraction(r2.coords);
-        if (o2 < overlap || (o2 <= MAX_LOOP_OVERLAP && overlap > MAX_LOOP_OVERLAP)) {
+        if (o2 < overlap || (o2 <= maxOverlap && overlap > maxOverlap)) {
           r = r2;
           overlap = o2;
         }
@@ -242,7 +272,7 @@ export async function buildLoop(client, { start, zone, target, brg, rng = Math.r
       diam *= 0.8;
       continue;
     }
-    if (overlap > MAX_LOOP_OVERLAP) {
+    if (overlap > maxOverlap) {
       // Toujours un têtard : on change la forme (diamètre) avant d'abandonner ce départ.
       diam *= attempt % 2 ? 1.25 : 0.8;
       continue;
@@ -252,7 +282,7 @@ export async function buildLoop(client, { start, zone, target, brg, rng = Math.r
     if (rel <= tolerance) break;
     diam = Math.min(diam * clamp(target / r.distance, 0.6, 1.6), cap);
   }
-  return acceptable(best);
+  return acceptable(best, maxRelError);
 }
 
 /** Aller (départ → p1 → p2) puis retour (p2 → p3 → départ) sans reprendre l'aller. */
@@ -280,18 +310,19 @@ async function twoStageLoop(client, start, wps) {
 
 /** Écarte les tracés très éloignés de la distance visée (départ mal situé sur le réseau, etc.). */
 const MAX_REL_ERROR = 0.4;
-const acceptable = (best) => (best && best.rel <= MAX_REL_ERROR ? best : null);
+const acceptable = (best, max = MAX_REL_ERROR) => (best && best.rel <= max ? best : null);
 
 /** Un aller-retour dans la direction `brg`. */
-export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.15 }) {
+export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.15, maxRelError = MAX_REL_ERROR, attempts = 3 }) {
   const half = target / 2;
+  brg = steer(zone, start, brg, half / DETOUR / 0.92);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.92;
   let d = Math.min(half / DETOUR, cap);
   if (d < 200) return null;
 
   let best = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const turn = destination(start, brg, d);
     const r = await client.route([start, turn]);
     const out = outsideFraction(zone, r.coords, 150);
@@ -304,7 +335,7 @@ export async function buildOutAndBack(client, { start, zone, target, brg, tolera
     if (rel <= tolerance) break;
     d = Math.min(d * clamp(half / r.distance, 0.6, 1.6), cap);
   }
-  if (!acceptable(best)) return null;
+  if (!acceptable(best, maxRelError)) return null;
   const back = best.coords.slice(0, -1).reverse();
   const coords = best.coords.concat(back);
   const { ascent, descent } = ascentDescent(coords);
@@ -318,14 +349,15 @@ export async function buildOutAndBack(client, { start, zone, target, brg, tolera
 }
 
 /** Un trajet A → B : B est choisi automatiquement dans la direction `brg`. */
-export async function buildAB(client, { start, zone, target, brg, tolerance = 0.2 }) {
+export async function buildAB(client, { start, zone, target, brg, tolerance = 0.2, maxRelError = MAX_REL_ERROR, attempts = 3 }) {
+  brg = steer(zone, start, brg, target / DETOUR / 0.92);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.92;
   let d = Math.min(target / DETOUR, cap);
   if (d < 300) return null;
 
   let best = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const end = pullIntoZone(zone, start, destination(start, brg, d));
     const r = cleanRoute(await client.route([start, end]));
     const out = outsideFraction(zone, r.coords, 150);
@@ -338,7 +370,7 @@ export async function buildAB(client, { start, zone, target, brg, tolerance = 0.
     if (rel <= tolerance) break;
     d = Math.min(d * clamp(target / r.distance, 0.6, 1.6), cap);
   }
-  return acceptable(best);
+  return acceptable(best, maxRelError);
 }
 
 export const TYPE_BUILDERS = { loop: buildLoop, 'out-back': buildOutAndBack, ab: buildAB };
@@ -367,7 +399,7 @@ export async function generateRoutes(client, opts) {
     ascMax = Infinity,
     level = 'moyen',
     count = 8,
-    concurrency = 3,
+    concurrency = 2, // le serveur public tue les requêtes quand on le charge trop
     rng = Math.random,
     onProgress = () => {},
     onRoute = () => {},
@@ -403,49 +435,106 @@ export async function generateRoutes(client, opts) {
     return v;
   };
 
-  // Plan de calcul : on alterne les types ; chaque tâche a son départ et son orientation.
-  const base = rng() * 360;
-  const order = shuffleStarts(starts, rng);
-  const jobs = Array.from({ length: count }, (_, i) => ({
-    type: types[i % types.length],
-    startIdx: i % order.length,
-    brg: wrap360(base + i * 137.5 + (rng() - 0.5) * 20), // angle d'or : directions bien réparties
-  }));
-
-  let next = 0;
-  let finished = 0;
+  // Bilan des essais : sert à expliquer à l'utilisateur pourquoi rien n'est sorti.
+  const stats = { tried: 0, noLoop: 0, tooFar: 0, overloaded: 0, offline: 0, isolated: 0, other: 0, relaxed: false };
   let fatal = false;
-  onProgress({ done: 0, total: count });
+  let netFails = 0;
 
-  const worker = async () => {
-    while (!fatal && !(signal && signal.aborted)) {
-      const i = next++;
-      if (i >= count) return;
-      const job = jobs[i];
-      const build = TYPE_BUILDERS[job.type];
-      // Si le départ ne convient pas (hors réseau, trop près du bord…), on tente le suivant.
-      for (let k = 0; k < Math.min(3, order.length); k++) {
-        const s = order[(job.startIdx + k) % order.length];
-        try {
-          const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng });
-          if (r) {
-            push(r, { type: job.type, start: { lat: s.lat, lon: s.lon }, startLabel: labelOf(s), bearing: Math.round(job.brg), overlap: r.overlap });
-            break;
-          }
-        } catch (e) {
-          if (e && e.name === 'AbortError') throw e;
-          if (e instanceof RouteError && RETRY_NEXT_START.includes(e.code) && k < 2) continue;
-          errors.push(e);
-          if (e instanceof RouteError && ['network', 'nodata', 'noprofile'].includes(e.code)) fatal = true;
-          break;
-        }
-      }
-      finished++;
-      onProgress({ done: finished, total: count });
-    }
+  const classifyFail = (e) => {
+    if (!(e instanceof RouteError)) return 'other';
+    if (['timeout', 'busy'].includes(e.code)) return 'overloaded';
+    if (e.code === 'network') return 'offline';
+    if (['island', 'noroute'].includes(e.code)) return 'isolated';
+    return 'other';
   };
-  await Promise.all(Array.from({ length: Math.min(concurrency, count) }, worker));
-  return { routes: results, errors };
+
+  /**
+   * Une passe de calcul. En mode `relaxed` (2e chance quand la passe stricte n'a rien donné),
+   * on accepte un peu de chemin repris et un écart de distance plus large — signalés sur la fiche.
+   */
+  const pass = async (relaxed, nJobs) => {
+    const base = rng() * 360;
+    const order = shuffleStarts(starts, rng);
+    const jobs = Array.from({ length: nJobs }, (_, i) => ({
+      type: types[i % types.length],
+      startIdx: i % order.length,
+      brg: wrap360(base + i * 137.5 + (rng() - 0.5) * 20), // angle d'or : directions bien réparties
+    }));
+    const extra = relaxed ? { maxOverlap: RELAXED_OVERLAP, maxRelError: 0.6, attempts: 4 } : {};
+    let next = 0;
+    let finished = 0;
+    onProgress({ done: 0, total: nJobs });
+
+    const worker = async () => {
+      while (!fatal && !(signal && signal.aborted)) {
+        const i = next++;
+        if (i >= nJobs) return;
+        const job = jobs[i];
+        const build = TYPE_BUILDERS[job.type];
+        // Départ inadapté, serveur saturé, coupure passagère : on tente un autre départ (3 au plus).
+        for (let k = 0; k < Math.min(3, order.length); k++) {
+          const s = order[(job.startIdx + k) % order.length];
+          stats.tried++;
+          try {
+            const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng, ...extra });
+            if (r) {
+              netFails = 0;
+              const flags = [];
+              if (relaxed && job.type === 'loop' && r.overlap > MAX_LOOP_OVERLAP) {
+                flags.push(`Boucle imparfaite : ${Math.round(r.overlap * 100)} % de chemin repris`);
+              }
+              push(r, { type: job.type, start: { lat: s.lat, lon: s.lon }, startLabel: labelOf(s), bearing: Math.round(job.brg), overlap: r.overlap, flags });
+              break;
+            }
+            stats.noLoop++;
+          } catch (e) {
+            if (e && e.name === 'AbortError') throw e;
+            const kind = classifyFail(e);
+            stats[kind]++;
+            if (e instanceof RouteError && ['nodata', 'noprofile'].includes(e.code)) {
+              errors.push(e);
+              fatal = true;
+              break;
+            }
+            if (kind === 'offline' && ++netFails >= 4) {
+              errors.push(e);
+              fatal = true;
+              break;
+            }
+            if (k < Math.min(3, order.length) - 1) continue; // il reste un autre départ à essayer
+            errors.push(e);
+          }
+        }
+        finished++;
+        onProgress({ done: finished, total: nJobs });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, nJobs) }, worker));
+  };
+
+  await pass(false, count);
+  // Rien (ou presque) de convenable : deuxième chance, plus souple, plutôt que de laisser l'écran vide.
+  if (results.length < Math.min(2, count) && !fatal && !(signal && signal.aborted)) {
+    stats.relaxed = true;
+    await pass(true, count);
+  }
+  return { routes: results, errors, stats };
+}
+
+/** Message clair quand aucun itinéraire n'a pu être calculé. */
+export function explainEmpty(stats, errors = []) {
+  if (stats && stats.tried) {
+    if (stats.offline >= stats.noLoop && stats.offline > stats.overloaded) return explainError(errors[0] || new RouteError('', { code: 'network' }));
+    if (stats.overloaded >= Math.max(stats.noLoop, stats.isolated)) {
+      return `Le serveur de routage est saturé (${stats.overloaded} essais refusés sur ${stats.tried}). Réessaie dans une minute, ou réduis la distance.`;
+    }
+    const parts = [];
+    if (stats.noLoop) parts.push(`${stats.noLoop} départs sans parcours convenable`);
+    if (stats.isolated) parts.push(`${stats.isolated} départs hors du réseau de chemins`);
+    if (stats.overloaded) parts.push(`${stats.overloaded} essais refusés par le serveur`);
+    return `Aucun itinéraire trouvé : ${parts.join(', ')} (sur ${stats.tried} essais). Essaie un rayon plus grand, une distance plus courte, ou « Aller-retour ».`;
+  }
+  return errors.length ? explainError(errors[0]) : 'Aucun itinéraire trouvé dans cette zone avec ces contraintes. Essaie une zone plus grande ou une distance plus courte.';
 }
 
 function shuffleStarts(starts, rng) {
