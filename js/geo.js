@@ -155,6 +155,13 @@ export function zoneBounds(zone) {
   ];
 }
 
+/** Centre d'une zone. */
+export function zoneCenter(zone) {
+  return zone.kind === 'circle'
+    ? zone.center
+    : { lat: (zone.south + zone.north) / 2, lon: (zone.west + zone.east) / 2 };
+}
+
 /** Rectangle à partir de deux coins opposés. */
 export function rectFromCorners(a, b) {
   return {

@@ -60,33 +60,37 @@ test('client BRouter : erreurs explicites', async () => {
   assert.match(explainError(new RouteError('x', { code: 'island' })), /inaccessible à pied/);
 });
 
+const circle = (r = 8000) => ({ kind: 'circle', center: start, radius: r });
+const seeded = (seed = 7) => () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const starts3 = [start, destination(start, 90, 2500), destination(start, 210, 2500)];
+
 test('boucle : dans la zone, proche de la distance visée', async () => {
   const client = createBRouterClient({ fetchImpl: fakeFetch() });
-  const zone = { kind: 'circle', center: start, radius: 8000 };
-  let seed = 7;
-  const rng = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-  const { routes } = await generateRoutes(client, { type: 'loop', start, zone, distMin: 10, distMax: 14, count: 4, rng });
+  const zone = circle();
+  const { routes } = await generateRoutes(client, { types: ['loop'], starts: starts3, zone, distMin: 10, distMax: 14, count: 4, rng: seeded() });
   assert.ok(routes.length >= 3, `variantes: ${routes.length}`);
   for (const r of routes) {
+    assert.equal(r.type, 'loop');
     assert.ok(outsideFraction(zone, r.coords, 150) <= 0.02);
     assert.ok(r.distance > 8000 && r.distance < 16000, `distance ${r.distance}`);
-    assert.ok(distance(r.coords[0], start) < 5 && distance(r.coords.at(-1), start) < 5, 'boucle fermée');
+    assert.ok(distance(r.coords[0], r.coords.at(-1)) < 5, 'boucle fermée');
     assert.ok(r.duration > 0);
+    assert.ok(r.start && typeof r.start.lat === 'number');
   }
 });
 
 test('boucle : zone rectangulaire respectée', async () => {
   const client = createBRouterClient({ fetchImpl: fakeFetch() });
   const zone = { kind: 'rect', south: 44.94, north: 45.06, west: 5.92, east: 6.08 };
-  const { routes } = await generateRoutes(client, { type: 'loop', start, zone, distMin: 8, distMax: 12, count: 4, rng: Math.random });
+  const { routes } = await generateRoutes(client, { types: ['loop'], starts: [start], zone, distMin: 8, distMax: 12, count: 4 });
   assert.ok(routes.length >= 1);
   for (const r of routes) assert.ok(outsideFraction(zone, r.coords, 150) <= 0.02);
 });
 
 test('aller-retour : symétrique, distance doublée, demi-tour renseigné', async () => {
   const client = createBRouterClient({ fetchImpl: fakeFetch() });
-  const zone = { kind: 'circle', center: start, radius: 10000 };
-  const { routes } = await generateRoutes(client, { type: 'out-back', start, zone, distMin: 10, distMax: 14, count: 3 });
+  const zone = circle(10000);
+  const { routes } = await generateRoutes(client, { types: ['out-back'], starts: starts3, zone, distMin: 10, distMax: 14, count: 3 });
   assert.ok(routes.length >= 2);
   const r = routes[0];
   assert.ok(Math.abs(r.coords[0].lat - r.coords.at(-1).lat) < 1e-9);
@@ -95,27 +99,66 @@ test('aller-retour : symétrique, distance doublée, demi-tour renseigné', asyn
   assert.ok(r.distance > 8000 && r.distance < 16000, `distance ${r.distance}`);
 });
 
-test('A → B : alternatives, doublons ignorés, drapeaux de contraintes', async () => {
-  const end = destination(start, 45, 6000);
+test('A → B automatique : arrivée choisie dans la zone, pas de drapeau de distance', async () => {
   const client = createBRouterClient({ fetchImpl: fakeFetch() });
-  const { routes } = await generateRoutes(client, {
-    type: 'ab', start, end, zone: null, distMin: 20, distMax: 25, ascMin: 0, ascMax: 10, count: 3,
-  });
-  assert.equal(routes.length, 1, 'le faux serveur renvoie 3 fois le même tracé');
-  assert.ok(!routes[0].flags.some((f) => /Plus (court|long)/.test(f)), 'pas de drapeau de distance en A → B');
-  assert.ok(routes[0].flags.some((f) => /D\+ au-dessus/.test(f)));
+  const zone = circle(10000);
+  const { routes } = await generateRoutes(client, { types: ['ab'], starts: starts3, zone, distMin: 8, distMax: 10, ascMax: 10, count: 3 });
+  assert.ok(routes.length >= 2);
+  for (const r of routes) {
+    assert.ok(distance(r.coords[0], r.coords.at(-1)) > 3000, 'départ ≠ arrivée');
+    assert.ok(outsideFraction(zone, r.coords, 150) <= 0.02);
+    assert.ok(!r.flags.some((f) => /Plus (court|long)/.test(f)));
+    assert.ok(r.flags.some((f) => /D\+ au-dessus/.test(f)));
+  }
 });
 
-test('zoneTooSmall', () => {
-  const zone = { kind: 'circle', center: start, radius: 1000 };
-  assert.ok(zoneTooSmall(zone, start, 15000, 'loop'));
-  assert.ok(!zoneTooSmall({ ...zone, radius: 10000 }, start, 15000, 'loop'));
+test('plusieurs types cochés simultanément : tous représentés, onRoute appelé au fil de l’eau', async () => {
+  const client = createBRouterClient({ fetchImpl: fakeFetch() });
+  const seen = [];
+  const { routes } = await generateRoutes(client, {
+    types: ['loop', 'out-back'], starts: starts3, zone: circle(10000), distMin: 10, distMax: 14, count: 6, rng: seeded(3),
+    onRoute: (v) => seen.push(v.type),
+  });
+  assert.equal(seen.length, routes.length);
+  assert.ok(routes.some((r) => r.type === 'loop'));
+  assert.ok(routes.some((r) => r.type === 'out-back'));
+  assert.deepEqual(routes.map((r) => r.id), routes.map((_, i) => i + 1));
+});
+
+test('départ imposé : un seul départ, utilisé par toutes les variantes', async () => {
+  const client = createBRouterClient({ fetchImpl: fakeFetch() });
+  const { routes } = await generateRoutes(client, { types: ['loop', 'out-back'], starts: [start], zone: circle(), distMin: 8, distMax: 12, count: 4 });
+  assert.ok(routes.length >= 2);
+  for (const r of routes) assert.ok(distance(r.start, start) < 1);
+});
+
+test('départ inutilisable (zone isolée) : on essaie le suivant', async () => {
+  const bad = destination(start, 90, 300);
+  const inner = fakeFetch();
+  const client = createBRouterClient({
+    fetchImpl: async (url) => {
+      const first = new URL(url).searchParams.get('lonlats').split('|')[0];
+      if (first.startsWith(bad.lon.toFixed(6))) return { ok: false, status: 400, text: async () => 'target island detected for section 0' };
+      return inner(url);
+    },
+  });
+  const { routes, errors } = await generateRoutes(client, { types: ['loop'], starts: [bad, start], zone: circle(), distMin: 8, distMax: 12, count: 2, rng: seeded(5) });
+  assert.equal(errors.length, 0);
+  assert.equal(routes.length, 2);
+});
+
+test('zoneTooSmall (au moins un type doit tenir)', () => {
+  const zone = circle(1000);
+  assert.ok(zoneTooSmall(zone, start, 60000, ['loop', 'out-back', 'ab']));
+  assert.ok(!zoneTooSmall(circle(10000), start, 15000, ['loop']));
+  // Une boucle de 12 km ne tient pas dans 1 km de rayon, mais un A → B de 2 km oui
+  assert.ok(zoneTooSmall(zone, start, 12000, ['loop']));
+  assert.ok(!zoneTooSmall(zone, start, 1500, ['ab']));
 });
 
 test('erreur réseau : génération interrompue proprement', async () => {
   const client = createBRouterClient({ profiles: ['p'], fetchImpl: async () => { throw new TypeError('x'); } });
-  const zone = { kind: 'circle', center: start, radius: 8000 };
-  const { routes, errors } = await generateRoutes(client, { type: 'loop', start, zone, distMin: 10, distMax: 14, count: 4 });
+  const { routes, errors } = await generateRoutes(client, { types: ['loop'], starts: [start], zone: circle(), distMin: 10, distMax: 14, count: 4 });
   assert.equal(routes.length, 0);
   assert.equal(errors[0].code, 'network');
 });
@@ -161,7 +204,7 @@ test('génération : un échec isolé (timeout) n’empêche pas les autres vari
     },
   });
   const zone = { kind: 'circle', center: start, radius: 8000 };
-  const { routes, errors } = await generateRoutes(client, { type: 'loop', start, zone, distMin: 10, distMax: 14, count: 4 });
+  const { routes, errors } = await generateRoutes(client, { types: ['loop'], starts: [start], zone, distMin: 10, distMax: 14, count: 4 });
   assert.equal(errors.length, 1);
   assert.equal(errors[0].code, 'timeout');
   assert.ok(routes.length >= 3);

@@ -46,54 +46,44 @@
 
       <!-- ======== Vue formulaire ======== -->
       <div id="viewForm">
-        <h1 class="title">Rando Calme <small>Étape 1 · carte et routage</small></h1>
+        <h1 class="title">Rando Calme <small>Choisis une zone, l'appli trouve les itinéraires</small></h1>
 
         <div class="block">
-          <h2>1. Départ</h2>
-          <div class="row">
-            <button id="btnStartGps" class="btn" type="button">📍 Ma position</button>
-            <button id="btnStartMap" class="btn" type="button">🎯 Sur la carte</button>
-          </div>
-          <p id="startInfo" class="info">Aucun départ choisi.</p>
-        </div>
-
-        <div class="block">
-          <h2>2. Type d'itinéraire</h2>
-          <div class="seg" id="segType" role="radiogroup" aria-label="Type d'itinéraire">
-            <button type="button" role="radio" data-value="loop">Boucle</button>
-            <button type="button" role="radio" data-value="out-back">Aller-retour</button>
-            <button type="button" role="radio" data-value="ab">A → B</button>
-          </div>
-          <div id="endRow" hidden>
-            <div class="row">
-              <button id="btnEndMap" class="btn" type="button">🏁 Choisir l'arrivée</button>
-            </div>
-            <p id="endInfo" class="info">Aucune arrivée choisie.</p>
-          </div>
-        </div>
-
-        <div class="block">
-          <h2>3. Zone</h2>
+          <h2>1. Zone de recherche</h2>
           <div class="seg" id="segZone" role="radiogroup" aria-label="Forme de la zone">
             <button type="button" role="radio" data-value="circle">Cercle</button>
             <button type="button" role="radio" data-value="rect">Rectangle</button>
           </div>
           <div id="zoneCircle">
-            <label class="slider">
-              <span>Rayon autour du départ <b id="radiusVal">8 km</b></span>
-              <input id="radius" type="range" min="1" max="40" step="0.5" value="8">
-            </label>
+            <div class="row" style="margin-top:10px">
+              <button id="btnCenterGps" class="btn" type="button">📍 Ma position</button>
+              <button id="btnCenterMap" class="btn" type="button">🎯 Sur la carte</button>
+            </div>
           </div>
           <div id="zoneRect" hidden>
-            <div class="row">
-              <button id="btnRect" class="btn" type="button">▢ Dessiner le rectangle</button>
+            <div class="row" style="margin-top:10px">
+              <button id="btnRect" class="btn" type="button">▢ Dessiner</button>
+              <button id="btnRectGps" class="btn" type="button">📍 Autour de moi</button>
             </div>
-            <p id="rectInfo" class="info">Touche deux coins opposés sur la carte.</p>
+          </div>
+          <label class="slider">
+            <span><span id="radiusLabel">Rayon</span> <b id="radiusVal">8 km</b></span>
+            <input id="radius" type="range" min="1" max="40" step="0.5" value="8">
+          </label>
+          <p id="zoneInfo" class="info">Aucune zone : touche « Ma position » ou place-la sur la carte.</p>
+        </div>
+
+        <div class="block">
+          <h2>2. Types d'itinéraires <small class="hint-inline">(plusieurs possibles)</small></h2>
+          <div class="chips" id="chipTypes">
+            <button type="button" class="chip" data-value="loop" aria-pressed="true">Boucle</button>
+            <button type="button" class="chip" data-value="out-back" aria-pressed="true">Aller-retour</button>
+            <button type="button" class="chip" data-value="ab" aria-pressed="false">A → B</button>
           </div>
         </div>
 
         <div class="block">
-          <h2>4. Effort</h2>
+          <h2>3. Effort</h2>
           <div class="pair">
             <label>Distance min <span class="unit">km</span>
               <input id="distMin" type="number" inputmode="decimal" min="1" max="100" step="0.5">
@@ -116,29 +106,43 @@
             <button type="button" role="radio" data-value="sportif">Sportif</button>
             <button type="button" role="radio" data-value="montagne">Montagne</button>
           </div>
+          <p class="info">Nombre de propositions</p>
+          <div class="seg" id="segCount" role="radiogroup" aria-label="Nombre de propositions">
+            <button type="button" role="radio" data-value="4">4</button>
+            <button type="button" role="radio" data-value="8">8</button>
+            <button type="button" role="radio" data-value="12">12</button>
+          </div>
         </div>
 
-        <p id="formError" class="error" role="alert" hidden></p>
-        <button id="btnGenerate" class="btn primary big" type="button">Générer les itinéraires</button>
-        <p class="foot">Itinéraires calculés avec BRouter · données © OpenStreetMap</p>
-      </div>
+        <details class="opt" id="optStart">
+          <summary>Départ imposé (facultatif)</summary>
+          <p class="info" style="margin-top:0">Par défaut, l'appli choisit elle-même les départs (parkings, départs de sentier, hameaux) dans la zone.</p>
+          <div class="row">
+            <button id="btnStartGps" class="btn" type="button">📍 Ma position</button>
+            <button id="btnStartMap" class="btn" type="button">🎯 Sur la carte</button>
+          </div>
+          <p id="startInfo" class="info">Aucun départ imposé.</p>
+          <button id="btnStartClear" class="btn" type="button" hidden>✕ Retirer le départ imposé</button>
+        </details>
 
-      <!-- ======== Vue progression ======== -->
-      <div id="viewProgress" hidden>
-        <h2 class="center">Calcul des itinéraires…</h2>
-        <div class="bar"><div id="barFill"></div></div>
-        <p id="progressText" class="info center"></p>
-        <button id="btnCancel" class="btn big" type="button">Annuler</button>
+        <p id="formError" class="error" role="alert" hidden></p>
+        <button id="btnGenerate" class="btn primary big" type="button">Trouver des itinéraires</button>
+        <p class="foot">Itinéraires calculés avec BRouter · points de départ Overpass · données © OpenStreetMap</p>
       </div>
 
       <!-- ======== Vue résultats ======== -->
       <div id="viewResults" hidden>
         <div class="row between">
           <button id="btnBack" class="btn" type="button">← Modifier</button>
-          <button id="btnRegen" class="btn" type="button">↻ Régénérer</button>
+          <button id="btnRegen" class="btn" type="button">↻ Autres itinéraires</button>
         </div>
-        <ul id="routeList" class="routes"></ul>
+        <div id="genBar" class="gen-bar" hidden>
+          <div class="line"><span id="genText"></span><button id="btnStop" class="btn" type="button">Arrêter</button></div>
+          <div class="bar"><div id="barFill"></div></div>
+        </div>
         <div id="detail" class="detail"></div>
+        <h2 class="list-title" id="listTitle" hidden>Tous les itinéraires</h2>
+        <ul id="routeList" class="routes"></ul>
         <div class="export-bar">
           <button id="btnDownload" class="btn" type="button">⬇ Télécharger</button>
           <button id="btnShare" class="btn primary" type="button">↗ Partager</button>

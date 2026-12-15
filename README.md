@@ -7,7 +7,7 @@ Sans serveur payant : tout tourne dans le navigateur, le routage utilise BRouter
 
 | Étape | Contenu | État |
 |---|---|---|
-| 1 | Carte, zone (cercle / rectangle), routage simple (boucle, aller-retour, A → B), profil altimétrique, export / partage GPX | **fait** |
+| 1 | Carte, zone (cercle / rectangle), recherche **automatique** des départs et des itinéraires (boucle, aller-retour, A → B, cochables ensemble), profil altimétrique, export / partage GPX | **fait** |
 | 2 | Profil BRouter « rando calme », score de tranquillité, revêtement (dur / stabilisé / terre) | à faire |
 | 3 | Météo le long du tracé, indice de boue, meilleure heure de départ | à faire |
 | 4 | 10–20 variantes, dédoublonnage, filtres et tri, finitions | à faire |
@@ -23,7 +23,7 @@ l'installation et le mode hors ligne fonctionnent. Le plus simple : GitHub Pages
 
 ## APK Android
 
-`dist/rando-calme-etape1.apk` : coquille WebView qui embarque l'appli web (aucun hébergement nécessaire) et ajoute les
+`dist/rando-calme.apk` : coquille WebView qui embarque l'appli web (aucun hébergement nécessaire) et ajoute les
 passerelles natives (position, enregistrement dans Téléchargements, partage du GPX). Android 10 minimum.
 
 ```bash
@@ -48,6 +48,7 @@ index.html, css/app.css        interface (feuille du bas, gros boutons)
 js/main.js                     orchestration de l'interface
 js/map.js                      carte Leaflet : fonds, marqueurs, zone, tracés
 js/router.js                   client BRouter + générateurs boucle / aller-retour / A → B
+js/overpass.js                 départs automatiques (parkings, sentiers, hameaux) via Overpass
 js/geo.js                      distances, zones, dénivelé, durée (Naismith) — sans DOM
 js/gpx.js                      export GPX 1.1
 js/profile.js                  profil altimétrique (canvas)

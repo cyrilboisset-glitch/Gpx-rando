@@ -1,13 +1,17 @@
-// Rando Calme — orchestration de l'interface (étape 1 : carte, zone, routage, export GPX).
+// Rando Calme — orchestration de l'interface.
+// On choisit une ZONE ; l'appli trouve elle-même les départs et les itinéraires (boucles,
+// allers-retours, A → B — cochables simultanément) puis exporte le GPX.
 import { createMap, ROUTE_COLORS, BASE_LAYERS } from './map.js';
 import { loadSettings, saveSettings } from './store.js';
 import {
   LEVELS,
+  destination,
   formatDuration,
   formatKm,
   inZone,
   rectFromCorners,
   rectSize,
+  zoneCenter,
 } from './geo.js';
 import {
   DEFAULT_BROUTER_URL,
@@ -17,18 +21,25 @@ import {
   generateRoutes,
   zoneTooSmall,
 } from './router.js';
+import { findStartCandidates, pickSpread } from './overpass.js';
 import { buildGpx, gpxFileName } from './gpx.js';
 import { drawProfile } from './profile.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'étape 1';
+const APP_VERSION = 'v0.2 · zone automatique';
+
+// Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
+const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
+
+const TYPE_NAMES = { loop: 'Boucle', 'out-back': 'Aller-retour', ab: 'Trajet A → B' };
+const TYPE_ICONS = { loop: '⟳', 'out-back': '⇄', ab: '→' };
 
 // ------------------------------------------------------------------ Carte
 const mapApi = createMap($('map'), { layer: S.layer, view: S.view });
 $('layerName').textContent = BASE_LAYERS[mapApi.baseKey].label;
 
-let mode = null; // 'start' | 'end' | 'rect1' | 'rect2' | null
+let mode = null; // 'center' | 'start' | 'rect1' | 'rect2' | null
 let rectCorner = null;
 let variants = [];
 let selectedId = null;
@@ -110,7 +121,7 @@ function toast(msg, { err = false, ms = 4000 } = {}) {
 // -------------------------------------------------------------- Zone & état
 function currentZone() {
   if (S.zoneKind === 'circle') {
-    return S.start ? { kind: 'circle', center: S.start, radius: S.radiusKm * 1000 } : null;
+    return S.center ? { kind: 'circle', center: S.center, radius: S.radiusKm * 1000 } : null;
   }
   return S.rect ? { kind: 'rect', ...S.rect } : null;
 }
@@ -118,14 +129,14 @@ function currentZone() {
 const fmtCoord = (p) => `${p.lat.toFixed(4).replace('.', ',')}, ${p.lon.toFixed(4).replace('.', ',')}`;
 
 function refreshMapOverlays({ fit = false } = {}) {
-  mapApi.setStart(S.start, (p) => {
-    S.start = p;
+  mapApi.setCenter(S.zoneKind === 'circle' ? S.center : null, (p) => {
+    S.center = p;
     persist();
     refreshForm();
     refreshMapOverlays();
   });
-  mapApi.setEnd(S.type === 'ab' ? S.end : null, (p) => {
-    S.end = p;
+  mapApi.setStart(S.start, (p) => {
+    S.start = p;
     persist();
     refreshForm();
   });
@@ -133,12 +144,16 @@ function refreshMapOverlays({ fit = false } = {}) {
 }
 
 function refreshForm() {
-  setSeg('segType', S.type);
   setSeg('segZone', S.zoneKind);
   setSeg('segLevel', S.level);
-  $('endRow').hidden = S.type !== 'ab';
+  setSeg('segCount', String(S.count));
+  document.querySelectorAll('#chipTypes .chip').forEach((c) => {
+    c.setAttribute('aria-pressed', String(S.types.includes(c.dataset.value)));
+  });
   $('zoneCircle').hidden = S.zoneKind !== 'circle';
   $('zoneRect').hidden = S.zoneKind !== 'rect';
+  $('radiusLabel').textContent =
+    S.zoneKind === 'circle' ? 'Rayon de la zone' : 'Demi-côté du carré « autour de moi »';
   $('radius').value = S.radiusKm;
   $('radiusVal').textContent = `${String(S.radiusKm).replace('.', ',')} km`;
   $('distMin').value = S.distMin;
@@ -146,18 +161,22 @@ function refreshForm() {
   $('ascMin').value = S.ascMin;
   $('ascMax').value = S.ascMax;
 
-  $('startInfo').innerHTML = S.start
-    ? `Départ : <b>${fmtCoord(S.start)}</b><br>Glisse le repère <b>D</b> pour l'ajuster.`
-    : 'Aucun départ choisi.';
-  $('endInfo').innerHTML = S.end
-    ? `Arrivée : <b>${fmtCoord(S.end)}</b>`
-    : 'Aucune arrivée choisie.';
-  if (S.rect) {
+  if (S.zoneKind === 'circle') {
+    $('zoneInfo').innerHTML = S.center
+      ? `Zone centrée sur <b>${fmtCoord(S.center)}</b>, rayon <b>${String(S.radiusKm).replace('.', ',')} km</b>.<br>Glisse le repère ◎ pour la déplacer.`
+      : 'Aucune zone : touche « Ma position » ou place-la sur la carte.';
+  } else if (S.rect) {
     const { width, height } = rectSize(S.rect);
-    $('rectInfo').innerHTML = `Rectangle : <b>${formatKm(width)} × ${formatKm(height)}</b>`;
+    $('zoneInfo').innerHTML = `Rectangle : <b>${formatKm(width)} × ${formatKm(height)}</b>`;
   } else {
-    $('rectInfo').textContent = 'Touche deux coins opposés sur la carte.';
+    $('zoneInfo').textContent = 'Aucune zone : dessine un rectangle (2 coins) ou utilise « Autour de moi ».';
   }
+
+  $('startInfo').innerHTML = S.start
+    ? `Départ imposé : <b>${fmtCoord(S.start)}</b> — glisse le repère <b>D</b> pour l'ajuster.`
+    : 'Aucun départ imposé.';
+  $('btnStartClear').hidden = !S.start;
+  if (S.start) $('optStart').open = true;
 }
 
 function setSeg(id, value) {
@@ -175,15 +194,27 @@ function bindSeg(id, onPick) {
   });
 }
 
-bindSeg('segType', (v) => {
-  S.type = v;
-  refreshMapOverlays();
-});
 bindSeg('segZone', (v) => {
   S.zoneKind = v;
   refreshMapOverlays({ fit: true });
 });
 bindSeg('segLevel', (v) => (S.level = v));
+bindSeg('segCount', (v) => (S.count = Number(v)));
+
+// Types : cases à cocher (au moins une)
+$('chipTypes').addEventListener('click', (e) => {
+  const c = e.target.closest('.chip');
+  if (!c) return;
+  const v = c.dataset.value;
+  if (S.types.includes(v)) {
+    if (S.types.length === 1) return toast('Garde au moins un type d’itinéraire.');
+    S.types = S.types.filter((t) => t !== v);
+  } else {
+    S.types = [...S.types, v];
+  }
+  persist();
+  refreshForm();
+});
 
 // Saisies numériques
 function bindNumber(id, key, { min = 0, max = 1e6 } = {}) {
@@ -204,18 +235,21 @@ let radiusRaf = 0;
 $('radius').addEventListener('input', () => {
   S.radiusKm = parseFloat($('radius').value);
   $('radiusVal').textContent = `${String(S.radiusKm).replace('.', ',')} km`;
-  cancelAnimationFrame(radiusRaf);
-  radiusRaf = requestAnimationFrame(() => mapApi.setZone(currentZone()));
+  if (S.zoneKind === 'circle') {
+    cancelAnimationFrame(radiusRaf);
+    radiusRaf = requestAnimationFrame(() => mapApi.setZone(currentZone()));
+  }
 });
 $('radius').addEventListener('change', () => {
   persist();
-  mapApi.setZone(currentZone(), { fit: true });
+  refreshForm();
+  if (S.zoneKind === 'circle') mapApi.setZone(currentZone(), { fit: true });
 });
 
 // ------------------------------------------------- Choix sur la carte (modes)
 const HINTS = {
-  start: 'Touche la carte pour placer le départ',
-  end: "Touche la carte pour placer l'arrivée",
+  center: 'Touche la carte pour placer le centre de la zone',
+  start: 'Touche la carte pour placer le départ imposé',
   rect1: 'Rectangle : touche le 1er coin',
   rect2: 'Touche maintenant le coin opposé',
 };
@@ -236,14 +270,14 @@ function leaveMode() {
 $('hintCancel').addEventListener('click', leaveMode);
 
 mapApi.onTap((p) => {
-  if (mode === 'start') {
-    S.start = p;
+  if (mode === 'center') {
+    S.center = p;
     persist();
     leaveMode();
     refreshForm();
     refreshMapOverlays({ fit: true });
-  } else if (mode === 'end') {
-    S.end = p;
+  } else if (mode === 'start') {
+    S.start = p;
     persist();
     leaveMode();
     refreshForm();
@@ -259,18 +293,24 @@ mapApi.onTap((p) => {
     leaveMode();
     refreshForm();
     refreshMapOverlays({ fit: true });
-  } else if (!S.start && !variants.length) {
-    // Confort : un premier appui sur la carte sans départ le définit.
-    S.start = p;
+  } else if (!currentZone() && S.zoneKind === 'circle' && !variants.length) {
+    // Confort : un premier appui sur la carte sans zone place le centre.
+    S.center = p;
     persist();
     refreshForm();
     refreshMapOverlays({ fit: true });
   }
 });
 
+$('btnCenterMap').addEventListener('click', () => enterMode('center'));
 $('btnStartMap').addEventListener('click', () => enterMode('start'));
-$('btnEndMap').addEventListener('click', () => enterMode('end'));
 $('btnRect').addEventListener('click', () => enterMode('rect1'));
+$('btnStartClear').addEventListener('click', () => {
+  S.start = null;
+  persist();
+  refreshForm();
+  refreshMapOverlays();
+});
 
 // ---------------------------------------------------------------- Géolocalisation
 function locate() {
@@ -287,7 +327,7 @@ function locate() {
         reject(
           new Error(
             err.code === 1
-              ? 'Autorisation de localisation refusée. Active-la dans les réglages du navigateur.'
+              ? 'Autorisation de localisation refusée. Active-la dans les réglages du téléphone.'
               : 'Position introuvable. Va à l’extérieur ou réessaie.'
           )
         ),
@@ -295,26 +335,39 @@ function locate() {
     );
   });
 }
-async function useLocation(asStart) {
+
+/** Position GPS → centre de zone, départ imposé, rectangle autour de soi, ou simple recentrage. */
+async function useLocation(as) {
   toast('Recherche de ta position…', { ms: 20000 });
   try {
     const p = await locate();
     $('toast').hidden = true;
     mapApi.setMe(p, p.accuracy);
-    if (asStart) {
-      S.start = { lat: p.lat, lon: p.lon };
-      persist();
-      refreshForm();
-      refreshMapOverlays({ fit: true });
+    const here = { lat: p.lat, lon: p.lon };
+    if (as === 'center') {
+      S.center = here;
+    } else if (as === 'start') {
+      S.start = here;
+    } else if (as === 'rect') {
+      const d = S.radiusKm * 1000;
+      S.rect = rectFromCorners(destination(destination(here, 0, d), 270, d), destination(destination(here, 180, d), 90, d));
     } else {
       mapApi.flyTo(p, 15);
+      return;
     }
+    persist();
+    refreshForm();
+    refreshMapOverlays({ fit: true });
+    return here;
   } catch (e) {
     toast(e.message, { err: true, ms: 6000 });
+    return null;
   }
 }
-$('btnStartGps').addEventListener('click', () => useLocation(true));
-$('btnLocate').addEventListener('click', () => useLocation(false));
+$('btnCenterGps').addEventListener('click', () => useLocation('center'));
+$('btnRectGps').addEventListener('click', () => useLocation('rect'));
+$('btnStartGps').addEventListener('click', () => useLocation('start'));
+$('btnLocate').addEventListener('click', () => useLocation('view'));
 
 $('btnLayers').addEventListener('click', () => {
   const key = mapApi.cycleBase();
@@ -335,7 +388,6 @@ mapApi.onMoveEnd((v) => {
 // ------------------------------------------------------------------ Génération
 function showView(name) {
   $('viewForm').hidden = name !== 'form';
-  $('viewProgress').hidden = name !== 'progress';
   $('viewResults').hidden = name !== 'results';
   $('sheetBody').scrollTop = 0;
 }
@@ -348,70 +400,109 @@ function formError(msg) {
 }
 
 function validate() {
-  const zone = currentZone();
-  if (!S.start) return 'Choisis d’abord un point de départ (bouton « Ma position » ou « Sur la carte »).';
-  if (S.zoneKind === 'rect' && !S.rect) return 'Dessine le rectangle de la zone.';
   if (S.distMin > S.distMax) return 'La distance minimale dépasse la distance maximale.';
-  if (!inZone(zone, S.start)) return 'Le point de départ doit se trouver dans la zone.';
-  if (S.type === 'ab') {
-    if (!S.end) return 'Choisis le point d’arrivée.';
-    if (!inZone(zone, S.end)) return 'L’arrivée est hors de la zone : agrandis la zone ou déplace l’arrivée.';
-  } else if (zoneTooSmall(zone, S.start, ((S.distMin + S.distMax) / 2) * 1000, S.type)) {
-    return 'La zone est trop petite pour cette distance : agrandis-la ou réduis la distance.';
+  if (S.zoneKind === 'rect' && !S.rect) return 'Dessine le rectangle de la zone, ou utilise « Autour de moi ».';
+  const zone = currentZone();
+  if (zone) {
+    if (S.start && !inZone(zone, S.start)) return 'Le départ imposé doit se trouver dans la zone.';
+    const target = ((S.distMin + S.distMax) / 2) * 1000;
+    if (zoneTooSmall(zone, zoneCenter(zone), target, S.types)) {
+      return 'La zone est trop petite pour cette distance : agrandis-la ou réduis la distance.';
+    }
   }
   return '';
 }
 
+function setGenBar(text, ratio) {
+  $('genBar').hidden = text == null;
+  if (text != null) {
+    $('genText').textContent = text;
+    $('barFill').style.width = `${Math.max(4, Math.round(ratio * 100))}%`;
+  }
+}
+
 async function generate() {
   formError('');
+  if (abortCtl) abortCtl.abort();
+
+  // Pas de zone circulaire encore : on prend la position GPS automatiquement.
+  if (S.zoneKind === 'circle' && !S.center) {
+    showView('form');
+    const here = await useLocation('center');
+    if (!here) {
+      formError('Place la zone sur la carte (« Sur la carte ») ou autorise la localisation.');
+      return;
+    }
+  }
   const err = validate();
   if (err) {
     showView('form');
     formError(err);
     return;
   }
+
   const zone = currentZone();
-  abortCtl = new AbortController();
-  // On repart du dernier profil qui a fonctionné (évite un appel inutile à chaque génération).
+  const ctl = (abortCtl = new AbortController());
+  const target = ((S.distMin + S.distMax) / 2) * 1000;
   const profiles = S.profile
     ? [S.profile, ...DEFAULT_PROFILES.filter((p) => p !== S.profile)]
     : DEFAULT_PROFILES;
   const client = createBRouterClient({
     baseUrl: S.brouterUrl || DEFAULT_BROUTER_URL,
     profiles,
-    signal: abortCtl.signal,
+    signal: ctl.signal,
   });
-  showView('progress');
-  $('barFill').style.width = '4%';
-  $('progressText').textContent = 'Préparation…';
+
+  // Vue résultats tout de suite : les variantes s'affichent au fur et à mesure.
   mapApi.clearRoutes();
+  clearProfileCursor();
   variants = [];
   selectedId = null;
+  $('routeList').innerHTML = '';
+  $('detail').innerHTML = '';
+  showView('results');
+  setSheet('half');
+  setGenBar('Recherche des points de départ…', 0.04);
 
-  const count = S.type === 'ab' ? 3 : 4;
   try {
+    // 1. Points de départ
+    let starts;
+    let note = '';
+    if (S.start) {
+      starts = [{ ...S.start, label: 'Départ imposé' }];
+    } else {
+      const { candidates, source } = await findStartCandidates(zone, { signal: ctl.signal });
+      starts = pickSpread(candidates, Math.max(S.count, 8));
+      if (source === 'grille') {
+        note = 'Départs choisis au hasard dans la zone (parkings indisponibles) — vérifie l’accès sur la carte.';
+      }
+    }
+    if (note) toast(note, { ms: 6000 });
+
+    // 2. Itinéraires
     const { routes, errors } = await generateRoutes(client, {
-      type: S.type,
-      start: S.start,
-      end: S.end,
+      types: S.types,
+      starts,
       zone,
       distMin: S.distMin,
       distMax: S.distMax,
       ascMin: S.ascMin,
       ascMax: S.ascMax,
       level: S.level,
-      count,
-      signal: abortCtl.signal,
+      count: S.count,
+      signal: ctl.signal,
       onProgress: ({ done, total }) => {
-        $('barFill').style.width = `${Math.max(4, (done / total) * 100)}%`;
-        $('progressText').textContent =
-          done >= total ? 'Finalisation…' : `${done} variante${done > 1 ? 's' : ''} calculée${done > 1 ? 's' : ''} sur ${total}…`;
+        setGenBar(`${done} / ${total} itinéraires calculés…`, done / total);
+      },
+      onRoute: (v) => {
+        variants.push(v);
+        renderList();
+        if (variants.length === 1) select(v.id, { fit: true });
+        else mapApi.setRoutes(variants, selectedId, (id) => select(id));
       },
     });
-    if (routes.length) {
-      S.profile = client.profile;
-      persist();
-    }
+    S.profile = client.profile;
+    persist();
     if (!routes.length) {
       showView('form');
       formError(
@@ -421,28 +512,42 @@ async function generate() {
       );
       return;
     }
-    // Les mieux calées sur la distance visée d'abord.
-    const target = ((S.distMin + S.distMax) / 2) * 1000;
-    routes.sort((a, b) => Math.abs(a.distance - target) - Math.abs(b.distance - target));
-    routes.forEach((r, i) => (r.id = i + 1));
-    variants = routes;
-    showResults();
+    finishResults(target, errors);
   } catch (e) {
     if (e && e.name === 'AbortError') {
-      showView('form');
+      // Arrêt demandé : on garde ce qui a déjà été trouvé.
+      if (variants.length) finishResults(target, []);
+      else showView('form');
       return;
     }
-    showView('form');
-    formError(explainError(e));
+    if (variants.length) {
+      finishResults(target, [e]);
+    } else {
+      showView('form');
+      formError(explainError(e));
+    }
   } finally {
-    abortCtl = null;
+    if (abortCtl === ctl) abortCtl = null;
   }
 }
 
+function finishResults(target, errors) {
+  setGenBar(null);
+  // Les mieux calés sur la distance visée d'abord (les boucles/allers-retours seulement : A → B libre).
+  variants.sort((a, b) => score(a, target) - score(b, target));
+  renderList();
+  mapApi.fitRoutes(variants);
+  if (errors.length && variants.length < S.count) {
+    toast(`${variants.length} itinéraire${variants.length > 1 ? 's' : ''} trouvé${variants.length > 1 ? 's' : ''} sur ${S.count} visés.`, { ms: 5000 });
+  }
+}
+const score = (v, target) => (v.type === 'ab' ? 0.5 * Math.abs(v.distance - target) : Math.abs(v.distance - target)) + (v.flags.length ? 1e6 : 0);
+
 $('btnGenerate').addEventListener('click', generate);
 $('btnRegen').addEventListener('click', generate);
-$('btnCancel').addEventListener('click', () => abortCtl && abortCtl.abort());
+$('btnStop').addEventListener('click', () => abortCtl && abortCtl.abort());
 $('btnBack').addEventListener('click', () => {
+  if (abortCtl) abortCtl.abort();
   // On retire les anciens tracés de la carte pour ne pas les confondre avec une nouvelle zone.
   mapApi.clearRoutes();
   clearProfileCursor();
@@ -452,28 +557,21 @@ $('btnBack').addEventListener('click', () => {
 });
 
 // ------------------------------------------------------------------- Résultats
-const TYPE_NAMES = { loop: 'Boucle', 'out-back': 'Aller-retour', ab: 'Trajet A → B' };
-
-function showResults() {
-  showView('results');
-  setSheet('half');
-  renderList();
-  select(variants[0].id, { fit: true });
-}
-
 function renderList() {
+  $('listTitle').hidden = variants.length === 0;
+  $('listTitle').textContent = `Tous les itinéraires (${variants.length})`;
   const ul = $('routeList');
   ul.innerHTML = '';
-  variants.forEach((v, i) => {
+  variants.forEach((v) => {
     const li = document.createElement('li');
     li.setAttribute('role', 'option');
     li.dataset.id = v.id;
     li.setAttribute('aria-selected', String(v.id === selectedId));
     li.innerHTML = `
-      <span class="swatch" style="background:${ROUTE_COLORS[i % ROUTE_COLORS.length]}"></span>
+      <span class="swatch" style="background:${ROUTE_COLORS[(v.id - 1) % ROUTE_COLORS.length]}"></span>
       <div class="main">
-        <b>Variante ${v.id} · ${formatKm(v.distance)}</b>
-        <span>D+ ${v.ascent} m · ${formatDuration(v.duration)}</span>
+        <b>${TYPE_ICONS[v.type]} ${TYPE_NAMES[v.type]} · ${formatKm(v.distance)}</b>
+        <span>D+ ${v.ascent} m · ${formatDuration(v.duration)}${v.startLabel ? ' · ' + esc(v.startLabel) : ''}</span>
       </div>
       ${v.flags.length ? '<span class="warn" aria-label="Hors contraintes">⚠</span>' : ''}`;
     li.addEventListener('click', () => select(v.id));
@@ -481,10 +579,16 @@ function renderList() {
   });
 }
 
+function esc(s) {
+  return String(s).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
+}
+
 function select(id, { fit = false } = {}) {
   selectedId = id;
   const v = variants.find((x) => x.id === id);
+  if (!v) return;
   mapApi.setRoutes(variants, id, (pickedId) => select(pickedId));
+  mapApi.setSelectedEnds(v);
   if (fit) mapApi.fitRoutes(variants);
   document.querySelectorAll('#routeList li').forEach((li) => {
     li.setAttribute('aria-selected', String(Number(li.dataset.id) === id));
@@ -495,6 +599,7 @@ function select(id, { fit = false } = {}) {
 function renderDetail(v) {
   const box = $('detail');
   const color = ROUTE_COLORS[(v.id - 1) % ROUTE_COLORS.length];
+  const nav = `https://www.google.com/maps/dir/?api=1&destination=${v.start.lat.toFixed(6)},${v.start.lon.toFixed(6)}&travelmode=driving`;
   box.innerHTML = `
     <div class="stats">
       <div class="stat"><b>${formatKm(v.distance)}</b><span>distance</span></div>
@@ -502,11 +607,12 @@ function renderDetail(v) {
       <div class="stat"><b>−${v.descent} m</b><span>dénivelé −</span></div>
       <div class="stat"><b>${formatDuration(v.duration)}</b><span>durée</span></div>
     </div>
+    <p class="start-line">${TYPE_ICONS[v.type]} ${TYPE_NAMES[v.type]} · Départ : <b>${esc(v.startLabel || fmtCoord(v.start))}</b>
+      · <a href="${nav}" target="_blank" rel="noopener">🧭 Y aller</a></p>
     ${v.flags.map((f) => `<p class="note">⚠ ${f}</p>`).join('')}
     <p class="profile-title">Profil altimétrique — touche le graphique pour suivre le tracé</p>
     <canvas id="profile" class="profile"></canvas>`;
   clearProfileCursor();
-  // Le canvas doit être dans le DOM visible pour mesurer sa taille.
   requestAnimationFrame(() => {
     clearProfileCursor = drawProfile($('profile'), v.coords, {
       color,
@@ -515,10 +621,6 @@ function renderDetail(v) {
   });
 }
 
-const selectedVariant = () => variants.find((x) => x.id === selectedId);
-$('btnDownload').addEventListener('click', () => selectedVariant() && downloadGpx(selectedVariant()));
-$('btnShare').addEventListener('click', () => selectedVariant() && shareGpx(selectedVariant()));
-
 // ------------------------------------------------------------------------ GPX
 function makeGpx(v) {
   const today = new Date();
@@ -526,16 +628,17 @@ function makeGpx(v) {
   const name = `${TYPE_NAMES[v.type]} ${Math.round(v.distance / 1000)} km – ${dateFr}`;
   const first = v.coords[0];
   const last = v.coords[v.coords.length - 1];
+  const startName = v.startLabel ? `Départ – ${v.startLabel}` : 'Départ';
   const waypoints = [];
   if (v.type === 'ab') {
-    waypoints.push({ ...first, name: 'Départ', sym: 'Flag, Green' });
+    waypoints.push({ ...first, name: startName, sym: 'Flag, Green' });
     waypoints.push({ ...last, name: 'Arrivée', sym: 'Flag, Red' });
   } else if (v.type === 'out-back') {
-    waypoints.push({ ...first, name: 'Départ / Arrivée', sym: 'Flag, Green' });
+    waypoints.push({ ...first, name: startName + ' (aller-retour)', sym: 'Flag, Green' });
     const turn = v.waypoints[0];
     if (turn) waypoints.push({ ...turn, name: 'Demi-tour', sym: 'Flag, Blue' });
   } else {
-    waypoints.push({ ...first, name: 'Départ / Arrivée', sym: 'Flag, Green' });
+    waypoints.push({ ...first, name: startName + ' / arrivée', sym: 'Flag, Green' });
   }
   const desc =
     `${formatKm(v.distance)}, D+ ${v.ascent} m, D- ${v.descent} m, ` +
@@ -543,11 +646,12 @@ function makeGpx(v) {
     'Généré par Rando Calme — données © OpenStreetMap.';
   const xml = buildGpx({ name, desc, coords: v.coords, waypoints, time: today });
   const stamp = today.toISOString().slice(0, 10);
-  return { xml, name, filename: gpxFileName(`${TYPE_NAMES[v.type]} ${Math.round(v.distance / 1000)} km ${stamp} v${v.id}`) };
+  return {
+    xml,
+    name,
+    filename: gpxFileName(`${TYPE_NAMES[v.type]} ${Math.round(v.distance / 1000)} km ${stamp} n${v.id}`),
+  };
 }
-
-// Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
-const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
 
 function downloadGpx(v) {
   const { xml, filename } = makeGpx(v);
@@ -588,6 +692,10 @@ async function shareGpx(v) {
   toast('Partage direct indisponible : le fichier a été téléchargé.');
 }
 
+const selectedVariant = () => variants.find((x) => x.id === selectedId);
+$('btnDownload').addEventListener('click', () => selectedVariant() && downloadGpx(selectedVariant()));
+$('btnShare').addEventListener('click', () => selectedVariant() && shareGpx(selectedVariant()));
+
 // ---------------------------------------------------------------------- Réglages
 $('btnSettings').addEventListener('click', () => {
   $('setBrouter').value = S.brouterUrl || '';
@@ -604,7 +712,7 @@ $('dlgSettings').addEventListener('close', () => {
 
 // ------------------------------------------------------------------------ Démarrage
 refreshForm();
-refreshMapOverlays({ fit: !S.view && !!S.start });
+refreshMapOverlays({ fit: !S.view && !!currentZone() });
 showView('form');
 
 if (!nativeBridge && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {

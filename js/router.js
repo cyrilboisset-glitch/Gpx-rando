@@ -186,7 +186,7 @@ export function loopWaypoints(start, brg, diam, wobble = [0, 0, 0]) {
  * la distance cible tout en restant dans la zone.
  * Retourne { coords, distance, ascent, descent, waypoints } ou null.
  */
-export async function buildLoop(client, { start, zone, target, brg, rng = Math.random, tolerance = 0.12 }) {
+export async function buildLoop(client, { start, zone, target, brg, rng = Math.random, tolerance = 0.15 }) {
   const wobble = [0, 1, 2].map(() => (rng() - 0.5) * 0.24);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.85;
@@ -194,7 +194,7 @@ export async function buildLoop(client, { start, zone, target, brg, rng = Math.r
   if (diam < 300) return null;
 
   let best = null;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const wps = loopWaypoints(start, brg, diam, wobble).map((p) => pullIntoZone(zone, start, p));
     const r = await client.route([start, ...wps, start]);
     // Le tracé réel peut déborder légèrement de la zone (tolérance de 150 m).
@@ -208,11 +208,15 @@ export async function buildLoop(client, { start, zone, target, brg, rng = Math.r
     if (rel <= tolerance) break;
     diam = Math.min(diam * clamp(target / r.distance, 0.6, 1.6), cap);
   }
-  return best;
+  return acceptable(best);
 }
 
+/** Écarte les tracés très éloignés de la distance visée (départ mal situé sur le réseau, etc.). */
+const MAX_REL_ERROR = 0.4;
+const acceptable = (best) => (best && best.rel <= MAX_REL_ERROR ? best : null);
+
 /** Un aller-retour dans la direction `brg`. */
-export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.12 }) {
+export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.15 }) {
   const half = target / 2;
   const room = rayExit(zone, start, brg);
   const cap = room * 0.92;
@@ -220,7 +224,7 @@ export async function buildOutAndBack(client, { start, zone, target, brg, tolera
   if (d < 200) return null;
 
   let best = null;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const turn = destination(start, brg, d);
     const r = await client.route([start, turn]);
     const out = outsideFraction(zone, r.coords, 150);
@@ -233,7 +237,7 @@ export async function buildOutAndBack(client, { start, zone, target, brg, tolera
     if (rel <= tolerance) break;
     d = Math.min(d * clamp(half / r.distance, 0.6, 1.6), cap);
   }
-  if (!best) return null;
+  if (!acceptable(best)) return null;
   const back = best.coords.slice(0, -1).reverse();
   const coords = best.coords.concat(back);
   const { ascent, descent } = ascentDescent(coords);
@@ -246,35 +250,71 @@ export async function buildOutAndBack(client, { start, zone, target, brg, tolera
   };
 }
 
+/** Un trajet A → B : B est choisi automatiquement dans la direction `brg`. */
+export async function buildAB(client, { start, zone, target, brg, tolerance = 0.2 }) {
+  const room = rayExit(zone, start, brg);
+  const cap = room * 0.92;
+  let d = Math.min(target / DETOUR, cap);
+  if (d < 300) return null;
+
+  let best = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const end = pullIntoZone(zone, start, destination(start, brg, d));
+    const r = await client.route([start, end]);
+    const out = outsideFraction(zone, r.coords, 150);
+    if (out > 0.02) {
+      d *= 0.8;
+      continue;
+    }
+    const rel = Math.abs(r.distance - target) / target;
+    if (!best || rel < best.rel) best = { ...r, rel };
+    if (rel <= tolerance) break;
+    d = Math.min(d * clamp(target / r.distance, 0.6, 1.6), cap);
+  }
+  return acceptable(best);
+}
+
+export const TYPE_BUILDERS = { loop: buildLoop, 'out-back': buildOutAndBack, ab: buildAB };
+
+const RETRY_NEXT_START = ['island', 'noroute'];
+
 /**
- * Génère `count` variantes. Chaque variante est :
- * { id, type, coords, distance, ascent, descent, duration, waypoints[], flags[] }
+ * Trouve automatiquement des itinéraires dans la zone.
+ *
+ * - `types`   : sous-ensemble de ['loop', 'out-back', 'ab'] (cases cochées simultanément)
+ * - `starts`  : points de départ possibles [{lat, lon, label?, name?}] — un seul si le départ est imposé
+ * - `count`   : nombre total de propositions visées, réparties entre les types
+ *
+ * Chaque variante : { id, type, start, startLabel, coords, distance, ascent, descent,
+ *                     duration, waypoints[], flags[] }. `onRoute(v)` est appelé dès qu'une
+ * variante est prête (affichage progressif).
  */
 export async function generateRoutes(client, opts) {
   const {
-    type,
-    start,
-    end,
+    types = ['loop'],
+    starts,
     zone,
     distMin,
     distMax,
     ascMin = 0,
     ascMax = Infinity,
     level = 'moyen',
-    count = 4,
-    concurrency = 2,
+    count = 8,
+    concurrency = 3,
     rng = Math.random,
     onProgress = () => {},
+    onRoute = () => {},
     signal,
   } = opts;
+  if (!starts || !starts.length) throw new RouteError('aucun point de départ', { code: 'nostart' });
   const target = ((distMin + distMax) / 2) * 1000;
   const results = [];
   const errors = [];
 
-  const push = (r, extra = {}) => {
+  const push = (r, extra) => {
+    const type = extra.type;
     const v = {
       id: results.length + 1,
-      type,
       coords: r.coords,
       distance: r.distance,
       ascent: r.ascent,
@@ -285,72 +325,92 @@ export async function generateRoutes(client, opts) {
       ...extra,
     };
     const km = v.distance / 1000;
-    // En A → B la distance est dictée par les deux points : seule la boucle / l'aller-retour la vise.
-    if (type !== 'ab' && km < distMin * 0.9) v.flags.push(`Plus court que prévu (${km.toFixed(1).replace('.', ',')} km)`);
-    if (type !== 'ab' && km > distMax * 1.1) v.flags.push(`Plus long que prévu (${km.toFixed(1).replace('.', ',')} km)`);
+    const fmt = (x) => x.toFixed(1).replace('.', ',');
+    // En A → B la distance est dictée par les deux points : seules les boucles / allers-retours la visent.
+    if (type !== 'ab' && km < distMin * 0.85) v.flags.push(`Plus court que prévu (${fmt(km)} km)`);
+    if (type !== 'ab' && km > distMax * 1.15) v.flags.push(`Plus long que prévu (${fmt(km)} km)`);
     if (v.ascent < ascMin) v.flags.push(`D+ sous le minimum (${v.ascent} m)`);
     if (v.ascent > ascMax) v.flags.push(`D+ au-dessus du maximum (${v.ascent} m)`);
     results.push(v);
+    onRoute(v);
     return v;
   };
 
-  if (type === 'ab') {
-    // Alternatives BRouter : alternativeidx 0, 1, 2…
-    for (let alt = 0; alt < count; alt++) {
-      if (signal && signal.aborted) break;
-      onProgress({ done: alt, total: count });
-      try {
-        const r = await client.route([start, end], alt);
-        const dup = results.some(
-          (v) => Math.abs(v.distance - r.distance) < 30 && v.coords.length === r.coords.length
-        );
-        if (!dup) push(r, { waypoints: [] });
-      } catch (e) {
-        if (e && e.name === 'AbortError') throw e;
-        // Les alternatives inexistantes renvoient une erreur : on s'arrête là.
-        if (alt === 0) errors.push(e);
-        break;
-      }
-    }
-    onProgress({ done: count, total: count });
-  } else {
-    const build = type === 'out-back' ? buildOutAndBack : buildLoop;
-    const base = rng() * 360;
-    const bearings = Array.from({ length: count }, (_, i) => wrap360(base + (i * 360) / count + (rng() - 0.5) * 30));
-    let next = 0;
-    let finished = 0;
-    let fatal = false;
-    onProgress({ done: 0, total: count });
-    // 2 calculs en parallèle : bon compromis entre rapidité et politesse envers le serveur public.
-    const worker = async () => {
-      while (!fatal && !(signal && signal.aborted)) {
-        const i = next++;
-        if (i >= count) return;
+  // Plan de calcul : on alterne les types ; chaque tâche a son départ et son orientation.
+  const base = rng() * 360;
+  const order = shuffleStarts(starts, rng);
+  const jobs = Array.from({ length: count }, (_, i) => ({
+    type: types[i % types.length],
+    startIdx: i % order.length,
+    brg: wrap360(base + i * 137.5 + (rng() - 0.5) * 20), // angle d'or : directions bien réparties
+  }));
+
+  let next = 0;
+  let finished = 0;
+  let fatal = false;
+  onProgress({ done: 0, total: count });
+
+  const worker = async () => {
+    while (!fatal && !(signal && signal.aborted)) {
+      const i = next++;
+      if (i >= count) return;
+      const job = jobs[i];
+      const build = TYPE_BUILDERS[job.type];
+      // Si le départ ne convient pas (hors réseau, trop près du bord…), on tente le suivant.
+      for (let k = 0; k < Math.min(3, order.length); k++) {
+        const s = order[(job.startIdx + k) % order.length];
         try {
-          const r = await build(client, { start, zone, target, brg: bearings[i], rng });
-          if (r) push(r, { bearing: Math.round(bearings[i]) });
+          const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng });
+          if (r) {
+            push(r, { type: job.type, start: { lat: s.lat, lon: s.lon }, startLabel: labelOf(s), bearing: Math.round(job.brg) });
+            break;
+          }
         } catch (e) {
           if (e && e.name === 'AbortError') throw e;
+          if (e instanceof RouteError && RETRY_NEXT_START.includes(e.code) && k < 2) continue;
           errors.push(e);
-          // Erreur « de fond » (réseau, profil, données) : inutile d'insister.
           if (e instanceof RouteError && ['network', 'nodata', 'noprofile'].includes(e.code)) fatal = true;
+          break;
         }
-        finished++;
-        onProgress({ done: finished, total: count });
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(concurrency, count) }, worker));
-  }
-
+      finished++;
+      onProgress({ done: finished, total: count });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, count) }, worker));
   return { routes: results, errors };
 }
 
-/** Détermine si la zone est probablement trop petite pour la distance voulue. */
-export function zoneTooSmall(zone, start, target, type) {
+function shuffleStarts(starts, rng) {
+  const a = starts.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function labelOf(s) {
+  // « Parking du Lac » reste tel quel ; « Les Granges » devient « Hameau Les Granges ».
+  if (s.name && s.label) {
+    return s.name.toLowerCase().includes(s.label.toLowerCase().split(' ')[0]) ? s.name : `${s.label} ${s.name}`;
+  }
+  return s.name || s.label || '';
+}
+
+/**
+ * La zone est-elle trop petite pour la distance voulue ? (vrai si AUCUN des types cochés ne tient)
+ * Le point de départ étant libre, on suppose le meilleur cas : départ au centre pour une boucle,
+ * départ au bord pour un aller-retour ou un A → B.
+ */
+export function zoneTooSmall(zone, center, target, types) {
   if (!zone) return false;
-  // Place disponible dans la meilleure direction (le départ peut être près d'un bord).
   let room = 0;
-  for (let b = 0; b < 360; b += 45) room = Math.max(room, rayExit(zone, start, b));
-  const needed = type === 'out-back' ? target / 2 / DETOUR : target / (Math.PI * DETOUR);
-  return needed > room * 0.85;
+  for (let b = 0; b < 360; b += 45) room = Math.max(room, rayExit(zone, center, b));
+  const fits = {
+    loop: target / (Math.PI * DETOUR) <= room * 0.85,
+    'out-back': target / 2 / DETOUR <= room * 2 * 0.9,
+    ab: target / DETOUR <= room * 2 * 0.9,
+  };
+  return !types.some((t) => fits[t]);
 }

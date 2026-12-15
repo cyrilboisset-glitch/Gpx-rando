@@ -70,8 +70,9 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
   const zoneLayer = L.layerGroup().addTo(map);
   const routeLayer = L.layerGroup().addTo(map);
   const markerLayer = L.layerGroup().addTo(map);
+  const selLayer = L.layerGroup().addTo(map);
   let startMarker = null;
-  let endMarker = null;
+  let centerMarker = null;
   let cornerMarker = null;
   let hoverMarker = null;
   let meMarker = null;
@@ -123,20 +124,33 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
         onDrag({ lat: ll.lat, lon: ll.lng });
       });
     },
-    setEnd(p, onDrag) {
-      if (endMarker) markerLayer.removeLayer(endMarker);
-      endMarker = null;
+    /** Centre de la zone circulaire (repère déplaçable). */
+    setCenter(p, onDrag) {
+      if (centerMarker) markerLayer.removeLayer(centerMarker);
+      centerMarker = null;
       if (!p) return;
-      endMarker = L.marker([p.lat, p.lon], {
-        icon: dot('end', 'A'),
+      centerMarker = L.marker([p.lat, p.lon], {
+        icon: dot('center', '◎'),
         draggable: true,
-        zIndexOffset: 900,
+        zIndexOffset: 800,
         keyboard: false,
       }).addTo(markerLayer);
-      endMarker.on('dragend', () => {
-        const ll = endMarker.getLatLng();
+      centerMarker.on('dragend', () => {
+        const ll = centerMarker.getLatLng();
         onDrag({ lat: ll.lat, lon: ll.lng });
       });
+    },
+    /** Départ / arrivée / demi-tour de la variante sélectionnée. */
+    setSelectedEnds(v) {
+      selLayer.clearLayers();
+      if (!v) return;
+      const first = v.coords[0];
+      const last = v.coords[v.coords.length - 1];
+      const add = (p, cls, label) =>
+        L.marker([p.lat, p.lon], { icon: dot(cls, label), interactive: false, zIndexOffset: 950 }).addTo(selLayer);
+      if (v.type === 'ab') add(last, 'end', 'A');
+      if (v.type === 'out-back' && v.waypoints[0]) add(v.waypoints[0], 'turn', '↺');
+      add(first, 'start', 'D');
     },
     setCorner(p) {
       if (cornerMarker) markerLayer.removeLayer(cornerMarker);
@@ -184,8 +198,8 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
     setRoutes(variants, selectedId, onSelect) {
       routeLayer.clearLayers();
       routeLines = [];
-      variants.forEach((v, i) => {
-        const color = ROUTE_COLORS[i % ROUTE_COLORS.length];
+      variants.forEach((v) => {
+        const color = ROUTE_COLORS[(v.id - 1) % ROUTE_COLORS.length];
         const latlngs = v.coords.map((p) => [p.lat, p.lon]);
         const selected = v.id === selectedId;
         const casing = L.polyline(latlngs, {
@@ -216,6 +230,7 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
     },
     clearRoutes() {
       routeLayer.clearLayers();
+      selLayer.clearLayers();
       routeLines = [];
       api.setHover(null);
     },

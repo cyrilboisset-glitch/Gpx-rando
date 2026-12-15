@@ -132,7 +132,7 @@ h2.center { text-transform: none; font-size: 18px; color: var(--ink); text-align
 .routes .swatch { flex: none; width: 14px; height: 40px; border-radius: 7px; }
 .routes .main { flex: 1; min-width: 0; }
 .routes .main b { font-size: 17px; }
-.routes .main span { display: block; font-size: 14px; color: var(--muted); }
+.routes .main > span { display: block; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .routes .warn { flex: none; color: var(--warn); font-size: 20px; }
 
 .detail { margin-top: 14px; }
@@ -157,6 +157,8 @@ h2.center { text-transform: none; font-size: 18px; color: var(--ink); text-align
 }
 .pin.start { background: var(--green); }
 .pin.end { background: #c62828; }
+.pin.turn { background: #1565c0; }
+.pin.center { background: #fff; color: var(--green-dark); border-color: var(--green); font-size: 20px; }
 .pin.corner { background: #455a64; width: 26px; height: 26px; margin: 4px; }
 .leaflet-container { font: inherit; }
 .leaflet-control-attribution { font-size: 10px; max-width: 70vw; }
@@ -167,3 +169,29 @@ h2.center { text-transform: none; font-size: 18px; color: var(--ink); text-align
 .dlg h2 { text-transform: none; font-size: 20px; color: var(--ink); }
 .field { display: block; margin-bottom: 14px; font-size: 14px; }
 .field small { display: block; margin-top: 6px; color: var(--muted); }
+
+/* ---------- Cases à cocher « types » ---------- */
+.chips { display: flex; gap: 8px; }
+.chip {
+  flex: 1; min-height: 56px; border: 1.5px solid #cfd6dd; border-radius: 14px; background: #fff; white-space: nowrap;
+  font-size: 14px; font-weight: 600; padding: 4px 6px; display: flex; align-items: center; justify-content: center; gap: 6px;
+}
+.chip::before { content: ''; width: 18px; height: 18px; border-radius: 6px; border: 2px solid #9ca3af; flex: none; }
+.chip[aria-pressed="true"] { border-color: var(--green); background: var(--green-soft); color: var(--green-dark); }
+.chip[aria-pressed="true"]::before {
+  border-color: var(--green); background: var(--green) center/14px no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 12 5 5 9-10'/%3E%3C/svg%3E");
+}
+details.opt { margin: 12px 0 4px; border-top: 1px solid var(--line); padding-top: 10px; }
+details.opt summary { min-height: 44px; display: flex; align-items: center; font-weight: 600; color: var(--muted); cursor: pointer; }
+.gen-bar { margin: 0 0 10px; padding: 10px 12px; border-radius: 14px; background: var(--green-soft); }
+.gen-bar .line { display: flex; align-items: center; gap: 10px; }
+.gen-bar .line span { flex: 1; font-size: 15px; }
+.gen-bar .btn { min-height: 44px; padding: 6px 12px; }
+.gen-bar .bar { margin: 8px 0 0; }
+.routes .tag { display: inline-block; margin-right: 6px; padding: 1px 8px; border-radius: 8px; background: #e5e7eb; font-size: 12px; font-weight: 700; vertical-align: 2px; }
+.start-line { margin: 0 0 10px; font-size: 14px; color: var(--muted); }
+.start-line a { color: var(--green-dark); font-weight: 700; text-decoration: none; white-space: nowrap; }
+h2 small.hint-inline { text-transform: none; font-weight: 500; letter-spacing: 0; color: #9ca3af; }
+.list-title { margin: 16px 0 8px; }
+.detail:empty { display: none; }
