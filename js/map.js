@@ -359,6 +359,19 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
       }).addTo(markerLayer);
     },
 
+    /** Suivi de position pendant la navigation : recentre sans changer le zoom (16 au minimum). */
+    follow(p, zoom = 16) {
+      map.setView([p.lat, p.lon], Math.max(map.getZoom(), zoom), { animate: true });
+    },
+    /** Appelé quand l'utilisateur déplace la carte au doigt. */
+    onUserMove(fn) {
+      map.on('dragstart', fn);
+    },
+    clearMe() {
+      if (meMarker) markerLayer.removeLayer(meMarker);
+      if (meCircle) markerLayer.removeLayer(meCircle);
+      meMarker = meCircle = null;
+    },
     flyTo(p, zoom = 14) {
       map.setView([p.lat, p.lon], Math.max(map.getZoom(), zoom));
     },

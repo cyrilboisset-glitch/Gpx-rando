@@ -4,6 +4,8 @@
 import { createMap, ROUTE_COLORS, BASE_LAYERS, setScan25 } from './map.js';
 import { DEFAULT_FILTERS, ASC_UNLIMITED, activeFilterCount, filterVariants, sortVariants, wxBadge } from './filters.js';
 import { POI_KINDS, fetchPois } from './poi.js';
+import { createLibrary, fromRecord, idbBackend, importedRecord, memoryBackend, parseGpx, toRecord } from './library.js';
+import { buildTrack, createNavTracker } from './navigation.js';
 import { loadSettings, saveSettings } from './store.js';
 import {
   LEVELS,
@@ -45,12 +47,13 @@ import { drawWeatherChart } from './wxchart.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.7.1 · critères stricts';
+const APP_VERSION = 'v0.8 · navigation et mes traces';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
 
 const TYPE_NAMES = { loop: 'Boucle', 'out-back': 'Aller-retour', ab: 'Trajet A → B', custom: 'Mon tracé' };
+const nameOf = (v) => v.title || TYPE_NAMES[v.type];
 const TYPE_ICON = { loop: 'i-loop', 'out-back': 'i-outback', ab: 'i-ab', custom: 'i-draw' };
 const icon = (name) => `<svg class="ic"><use href="#${name}"/></svg>`;
 
@@ -475,6 +478,7 @@ mapApi.onMoveEnd((v) => {
 function showView(name) {
   $('viewForm').hidden = name !== 'form';
   $('viewResults').hidden = name !== 'results';
+  $('viewLib').hidden = name !== 'lib';
   $('sheetBody').scrollTop = 0;
 }
 
@@ -748,17 +752,19 @@ function cardHtml(v, expanded) {
         ${slopeLine(v)}
         <canvas class="wxchart" hidden></canvas>
         <div class="rc-actions">
-          ${v.type === 'custom' ? `<button class="btn" type="button" data-act="edit">${icon('i-draw')}Modifier</button>` : ''}
-          <button class="btn" type="button" data-act="dl">${icon('i-download')}Télécharger</button>
-          <button class="btn primary" type="button" data-act="share">${icon('i-share')}Partager</button>
+          <button class="btn primary wide" type="button" data-act="nav">${icon('i-nav')}Naviguer sur cette trace</button>
+          <button class="btn${v.saved ? ' saved' : ''}" type="button" data-act="save">${icon(v.saved ? 'i-check' : 'i-bookmark')}${v.saved ? 'Enregistrée' : 'Enregistrer'}</button>
+          ${v.type === 'custom' && v.draw ? `<button class="btn" type="button" data-act="edit">${icon('i-draw')}Modifier</button>` : ''}
+          <button class="btn" type="button" data-act="dl">${icon('i-download')}GPX</button>
+          <button class="btn" type="button" data-act="share">${icon('i-share')}Partager</button>
         </div>
       </div>`;
   }
   return `
-    <button class="rc-head" type="button" aria-label="${TYPE_NAMES[v.type]} ${formatKm(v.distance)}">
+    <button class="rc-head" type="button" aria-label="${esc(nameOf(v))} ${formatKm(v.distance)}">
       <span class="rc-ico">${icon(TYPE_ICON[v.type])}</span>
       <span class="rc-main">
-        <span class="rc-title">${TYPE_NAMES[v.type]} <span>${formatKm(v.distance)}</span></span>
+        <span class="rc-title">${esc(nameOf(v))} <span>${formatKm(v.distance)}</span></span>
         <span class="rc-meta">${meta}</span>
       </span>
       <span class="rc-chev">${icon('i-chevron')}</span>
@@ -802,6 +808,8 @@ function renderList() {
       });
       const ed = li.querySelector('[data-act="edit"]');
       if (ed) ed.addEventListener('click', () => startDraw(v));
+      li.querySelector('[data-act="nav"]').addEventListener('click', () => startNav(v));
+      li.querySelector('[data-act="save"]').addEventListener('click', () => saveVariant(v));
       li.querySelector('[data-act="dl"]').addEventListener('click', () => downloadGpx(v));
       li.querySelector('[data-act="share"]').addEventListener('click', () => shareGpx(v));
     }
@@ -860,7 +868,7 @@ function select(id, { fit = false, fitOne = false, scroll = false } = {}) {
 function makeGpx(v) {
   const today = new Date();
   const dateFr = today.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' });
-  const name = `${TYPE_NAMES[v.type]} ${Math.round(v.distance / 1000)} km – ${dateFr}`;
+  const name = v.title || `${TYPE_NAMES[v.type]} ${Math.round(v.distance / 1000)} km – ${dateFr}`;
   const first = v.coords[0];
   const last = v.coords[v.coords.length - 1];
   const startName = v.startLabel ? `Départ – ${v.startLabel}` : 'Départ';
@@ -878,6 +886,7 @@ function makeGpx(v) {
   } else {
     waypoints.push({ ...first, name: startName + ' / arrivée', sym: 'Flag, Green' });
   }
+  for (const w of v.extraWpts || []) waypoints.push({ ...w, sym: 'Flag, Blue' });
   for (const q of v.pois || []) {
     waypoints.push({
       lat: q.lat,
@@ -889,13 +898,13 @@ function makeGpx(v) {
   const desc =
     `${formatKm(v.distance)}, D+ ${v.ascent} m, D- ${v.descent} m, ` +
     `durée estimée ${formatDuration(v.duration)} (${LEVELS[S.level].label.toLowerCase()}). ` +
-    (v.type === 'custom' ? 'Tracé personnel créé avec Rando Calme — données © OpenStreetMap.' : 'Généré par Rando Calme — données © OpenStreetMap.');
+    (v.kind === 'imported' ? 'Trace importée dans Rando Calme.' : v.type === 'custom' ? 'Tracé personnel créé avec Rando Calme — données © OpenStreetMap.' : 'Généré par Rando Calme — données © OpenStreetMap.');
   const xml = buildGpx({ name, desc, coords: v.coords, waypoints, time: today });
   const stamp = today.toISOString().slice(0, 10);
   return {
     xml,
     name,
-    filename: gpxFileName(`${TYPE_NAMES[v.type]} ${Math.round(v.distance / 1000)} km ${stamp} n${v.id}`),
+    filename: gpxFileName(v.title ? `${v.title} ${stamp}` : `${TYPE_NAMES[v.type]} ${Math.round(v.distance / 1000)} km ${stamp} n${v.id}`),
   };
 }
 
@@ -942,7 +951,7 @@ async function shareGpx(v) {
 let mudState = null; // dernier indice de boue calculé
 
 async function loadMud(center, signal) {
-  const key = `rando-calme:mud:${center.lat.toFixed(1)},${center.lon.toFixed(1)}`;
+  const key = `rando-calme:mud2:${center.lat.toFixed(1)},${center.lon.toFixed(1)}`;
   let cached = null;
   try {
     cached = JSON.parse(localStorage.getItem(key) || 'null');
@@ -1672,6 +1681,318 @@ async function loadAllWeather() {
     wxAllBusy = false;
   }
 }
+
+// ------------------------------------------------------------ Mes traces (enregistrées)
+let lib;
+try {
+  lib = createLibrary(typeof indexedDB !== 'undefined' ? idbBackend() : memoryBackend());
+} catch {
+  lib = createLibrary(memoryBackend());
+}
+let libReturn = 'form';
+const nextCustomId = () => 1000 + Math.max(0, ...variants.filter((x) => x.type === 'custom').map((x) => x.id - 1000)) + 1;
+
+async function refreshLibCount() {
+  try {
+    const n = (await lib.list()).length;
+    $('btnLibCount').textContent = n ? ` (${n})` : '';
+  } catch { /* stockage indisponible */ }
+}
+
+function defaultName(v) {
+  const km = `${String(Math.round(v.distance / 100) / 10).replace('.', ',')} km`;
+  if (v.title) return v.title;
+  if (v.type === 'custom') return `Mon tracé ${km}`;
+  return `${TYPE_NAMES[v.type]} ${km}${v.startLabel ? ` – ${v.startLabel}` : ''}`.slice(0, 80);
+}
+
+function askName(title, initial, okLabel = 'Enregistrer') {
+  return new Promise((resolve) => {
+    const d = $('dlgName');
+    $('nameTitle').textContent = title;
+    $('nameInput').value = initial;
+    $('nameOk').textContent = okLabel;
+    d.returnValue = '';
+    d.addEventListener('close', () => resolve(d.returnValue === 'ok' ? $('nameInput').value.trim() || initial : null), { once: true });
+    d.showModal();
+    $('nameInput').select();
+  });
+}
+
+/** Enregistre l'itinéraire ouvert (ou met à jour la trace déjà enregistrée). */
+async function saveVariant(v) {
+  try {
+    let name = v.title;
+    if (!v.saved) {
+      name = await askName('Enregistrer cette trace', defaultName(v));
+      if (!name) return;
+    }
+    const wasSaved = !!v.saved;
+    const rec = await lib.save(toRecord({ ...v, pois: v.pois }, { name, kind: v.kind }));
+    v.saved = rec.id;
+    v.title = name;
+    toast(wasSaved ? 'Trace mise à jour dans Mes traces.' : 'Trace enregistrée dans Mes traces.');
+    refreshLibCount();
+    if (v.id === selectedId) renderList();
+  } catch (e) {
+    toast(`Enregistrement impossible : ${e && e.message ? e.message : 'stockage plein ou indisponible'}.`, { err: true, ms: 6000 });
+  }
+}
+
+const KIND_LABEL = { generated: 'Générée', drawn: 'Dessinée', imported: 'Importée' };
+
+async function renderLib() {
+  let items = [];
+  try {
+    items = await lib.list();
+  } catch (e) {
+    toast('Stockage des traces indisponible sur cet appareil.', { err: true });
+  }
+  $('libEmpty').hidden = items.length > 0;
+  const ul = $('libList');
+  ul.innerHTML = '';
+  for (const t of items) {
+    const li = document.createElement('li');
+    li.className = 'lib-item';
+    li.dataset.id = t.id;
+    const date = new Date(t.savedAt).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' });
+    li.innerHTML = `
+      <div class="lib-main">
+        <b>${esc(t.name)}</b>
+        <span>${formatKm(t.distance)} · D+ ${t.ascent} m · ${formatDuration(t.duration)}</span>
+        <small>${KIND_LABEL[t.kind] || 'Trace'} · enregistrée le ${date}${t.closed ? ' · boucle' : ''}</small>
+      </div>
+      <div class="lib-act">
+        <button class="btn primary" type="button" data-act="nav">${icon('i-nav')}Naviguer</button>
+        <button class="btn" type="button" data-act="open">Voir</button>
+        <button class="btn" type="button" data-act="dl">${icon('i-download')}GPX</button>
+        <button class="btn" type="button" data-act="share">${icon('i-share')}Partager</button>
+        <button class="btn" type="button" data-act="rename">${icon('i-draw')}Nom</button>
+        <button class="btn danger" type="button" data-act="del">${icon('i-trash')}Retirer</button>
+      </div>`;
+    ul.appendChild(li);
+  }
+}
+
+function showLib() {
+  libReturn = !$('viewResults').hidden ? 'results' : 'form';
+  if (abortCtl) abortCtl.abort();
+  showView('lib');
+  if (sheetState === 'min') setSheet('half');
+  renderLib();
+}
+
+/** Ouvre une trace enregistrée sur la carte (une seule fois : si elle est déjà ouverte, on la retrouve). */
+async function openSaved(id, { navigate = false } = {}) {
+  let rec = null;
+  try {
+    rec = await lib.get(id);
+  } catch { /* lecture impossible */ }
+  if (!rec) return toast('Trace introuvable.', { err: true });
+  let v = variants.find((x) => x.saved === id);
+  if (!v) {
+    v = fromRecord(rec, nextCustomId());
+    variants.unshift(v);
+  }
+  resetFilters();
+  showView('results');
+  setSheet('half');
+  select(v.id, { fitOne: true, scroll: true });
+  if (navigate) startNav(v);
+}
+
+let armed = null;
+$('libList').addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  const id = b.closest('.lib-item').dataset.id;
+  const act = b.dataset.act;
+  if (act === 'del') {
+    if (armed !== b) {
+      if (armed) { armed.classList.remove('armed'); armed.lastChild.textContent = 'Retirer'; }
+      armed = b;
+      b.classList.add('armed');
+      b.lastChild.textContent = 'Sûr ?';
+      setTimeout(() => { if (armed === b) { b.classList.remove('armed'); b.lastChild.textContent = 'Retirer'; armed = null; } }, 3500);
+      return;
+    }
+    armed = null;
+    await lib.remove(id);
+    variants.forEach((v) => { if (v.saved === id) { delete v.saved; } });
+    toast('Trace retirée de Mes traces.');
+    refreshLibCount();
+    renderLib();
+    return;
+  }
+  if (act === 'rename') {
+    const metas = await lib.list();
+    const cur = metas.find((x) => x.id === id);
+    const name = await askName('Renommer la trace', cur ? cur.name : '', 'Renommer');
+    if (name) {
+      await lib.rename(id, name);
+      variants.forEach((v) => { if (v.saved === id) v.title = name; });
+      renderLib();
+    }
+    return;
+  }
+  if (act === 'open' || act === 'nav') return openSaved(id, { navigate: act === 'nav' });
+  const rec = await lib.get(id);
+  if (!rec) return toast('Trace introuvable.', { err: true });
+  const v = fromRecord(rec, 0);
+  if (act === 'dl') downloadGpx(v);
+  if (act === 'share') shareGpx(v);
+});
+
+$('btnLib').addEventListener('click', showLib);
+$('libBack').addEventListener('click', () => showView(libReturn));
+$('libImport').addEventListener('click', () => $('fileGpx').click());
+$('fileGpx').addEventListener('change', async () => {
+  const files = [...$('fileGpx').files];
+  $('fileGpx').value = '';
+  let ok = 0;
+  for (const f of files) {
+    try {
+      const gpx = parseGpx(await f.text(), f.name.replace(/\.gpx$/i, ''));
+      await lib.save(importedRecord(gpx, { level: S.level }));
+      ok++;
+    } catch (e) {
+      toast(`${f.name} : ${e && e.message ? e.message : 'lecture impossible'}`, { err: true, ms: 6000 });
+    }
+  }
+  if (ok) toast(`${ok} trace${ok > 1 ? 's' : ''} importée${ok > 1 ? 's' : ''}.`);
+  refreshLibCount();
+  renderLib();
+});
+refreshLibCount();
+
+// ------------------------------------------------------------------ Navigation
+// Suivi GPS le long d'une trace : distance et D+ restants, heure d'arrivée, alerte si on s'écarte.
+let nav = null;
+const fmtDist = (m) => (m < 950 ? `${Math.round(m / 10) * 10} m` : `${(m / 1000).toFixed(m < 10000 ? 2 : 1).replace('.', ',')} km`);
+const CARDINALS = ['nord', 'nord-est', 'est', 'sud-est', 'sud', 'sud-ouest', 'ouest', 'nord-ouest'];
+const cardinal = (b) => CARDINALS[Math.round((((b % 360) + 360) % 360) / 45) % 8];
+
+async function holdScreen(on) {
+  if (nativeBridge && nativeBridge.keepScreenOn) {
+    try { nativeBridge.keepScreenOn(on); } catch { /* ancienne version de la coquille */ }
+  }
+  try {
+    if (on) {
+      if (nav && navigator.wakeLock && !nav.wake) {
+        nav.wake = await navigator.wakeLock.request('screen');
+        nav.wake.addEventListener('release', () => { if (nav) nav.wake = null; });
+      }
+    } else if (nav && nav.wake) {
+      const w = nav.wake;
+      nav.wake = null;
+      await w.release();
+    }
+  } catch { /* écran non verrouillable : l'appli reste utilisable */ }
+}
+document.addEventListener('visibilitychange', () => {
+  if (nav && document.visibilityState === 'visible') holdScreen(true);
+});
+mapApi.onUserMove(() => {
+  if (!nav) return;
+  nav.follow = false;
+  $('nCenter').classList.add('hl');
+});
+
+function startNav(v) {
+  if (nav) return;
+  if (!navigator.geolocation) return toast('Géolocalisation indisponible sur cet appareil.', { err: true });
+  if (v.coords.length < 2) return toast('Trace trop courte pour naviguer.', { err: true });
+  if (draw) leaveDraw({ restore: false });
+  if (abortCtl) abortCtl.abort();
+  const track = buildTrack(v.coords);
+  nav = { v, track, tracker: createNavTracker(track, { level: S.level }), follow: true, watchId: null, wake: null, wasOff: false, arrivedShown: false, last: null, quitArmed: 0, sheetBefore: sheetState, firstFix: true };
+  document.body.classList.add('navigating');
+  $('navBar').hidden = false;
+  $('navBar').className = 'navbar';
+  $('nCenter').classList.remove('hl');
+  $('nRem').textContent = formatKm(track.total);
+  $('nUp').textContent = `${Math.round(track.ascTotal)} m`;
+  $('nEta').textContent = '–';
+  $('nProg').style.width = '0%';
+  $('nMsg').textContent = 'Recherche du signal GPS…';
+  mapApi.setBottomPad(0);
+  mapApi.setRoutes([v], v.id, () => {});
+  mapApi.setSelectedEnds(v);
+  mapApi.setTrackColors(null);
+  mapApi.setHiker(null);
+  mapApi.setPois(v.pois || null);
+  mapApi.fitRoutes([v]);
+  holdScreen(true);
+  nav.watchId = navigator.geolocation.watchPosition(onNavFix, onNavError, { enableHighAccuracy: true, maximumAge: 1000, timeout: 30000 });
+}
+
+function onNavFix(pos) {
+  if (!nav) return;
+  const fix = { lat: pos.coords.latitude, lon: pos.coords.longitude, accuracy: pos.coords.accuracy, ts: pos.timestamp };
+  nav.last = fix;
+  const st = nav.tracker.update(fix);
+  mapApi.setMe(fix, fix.accuracy);
+  if (nav.follow) mapApi.follow(fix, nav.firstFix ? 16 : 0);
+  nav.firstFix = false;
+  if (!st) return;
+  $('nRem').textContent = st.arrived ? '0 m' : fmtDist(st.remaining);
+  $('nUp').textContent = `${st.ascRemaining} m`;
+  $('nEta').textContent = st.arrived ? 'ici' : new Date(Date.now() + st.etaSec * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  $('nProg').style.width = `${Math.round(st.progress * 100)}%`;
+  const bar = $('navBar');
+  bar.classList.toggle('off', st.off && !st.arrived);
+  bar.classList.toggle('done', st.arrived);
+  let msg;
+  if (st.arrived) msg = 'Arrivée ! Tu es au bout de la trace.';
+  else if (st.off && st.along < 30) msg = `Tu n’es pas encore sur la trace : ${fmtDist(st.dist)} du départ.`;
+  else if (st.off) msg = `Hors tracé : ${fmtDist(st.dist)}. Rejoins la trace vers le ${cardinal(st.rejoin.bearing)}.`;
+  else if (st.weak) msg = `Signal GPS faible (± ${Math.round(fix.accuracy)} m).`;
+  else msg = `Sur la trace · ${fmtDist(st.done)} parcourus (${Math.round(st.progress * 100)} %).`;
+  $('nMsg').textContent = msg;
+  if (st.off && !nav.wasOff && st.along >= 30) {
+    if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+  }
+  nav.wasOff = st.off;
+  if (st.arrived && !nav.arrivedShown) {
+    nav.arrivedShown = true;
+    if (navigator.vibrate) navigator.vibrate([500, 200, 500, 200, 500]);
+  }
+}
+
+function onNavError(err) {
+  if (!nav) return;
+  $('nMsg').textContent =
+    err.code === 1
+      ? 'Localisation refusée : autorise-la dans les réglages du téléphone, puis relance la navigation.'
+      : 'Signal GPS introuvable. Va à l’extérieur : la navigation reprend toute seule.';
+}
+
+function stopNav() {
+  if (!nav) return;
+  const n = nav;
+  if (n.watchId !== null) navigator.geolocation.clearWatch(n.watchId);
+  holdScreen(false);
+  nav = null;
+  document.body.classList.remove('navigating');
+  $('navBar').hidden = true;
+  mapApi.clearMe();
+  setSheet(n.sheetBefore === 'min' ? 'half' : n.sheetBefore);
+  mapApi.setRoutes(shown(), selectedId, (pid) => select(pid, { scroll: true }));
+  mapApi.fitRoutes([n.v]);
+}
+
+$('nCenter').addEventListener('click', () => {
+  if (!nav) return;
+  nav.follow = true;
+  $('nCenter').classList.remove('hl');
+  if (nav.last) mapApi.follow(nav.last, 16);
+});
+$('nQuit').addEventListener('click', () => {
+  if (!nav) return;
+  if (Date.now() - nav.quitArmed < 3500) return stopNav();
+  nav.quitArmed = Date.now();
+  toast('Touche encore « Terminer » pour arrêter la navigation.', { ms: 3000 });
+});
 
 // ---------------------------------------------------------------------- Réglages
 $('btnSettings').addEventListener('click', () => {

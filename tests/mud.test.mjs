@@ -23,7 +23,7 @@ test('pluie récente abondante → sol détrempé, goudron conseillé', () => {
 test('pas de pluie, soleil → sol sec', () => {
   const m = mudIndex(series({ rain: () => 0, rad: () => 500 }), NOW);
   assert.ok(m.index < 25, `index ${m.index}`);
-  assert.match(m.reason, /sol sec/);
+  assert.match(m.reason, /Aucune pluie depuis 5 jours : chemins de terre praticables/);
   assert.ok(!m.wet);
 });
 
@@ -50,4 +50,39 @@ test('parseMudResponse : heures locales → instants, colonnes absentes → null
   const d = parseMudResponse({ utc_offset_seconds: 7200, hourly: { time: ['2026-04-10T12:00'], temperature_2m: [10], precipitation: [0] } });
   assert.equal(d.times[0], Date.UTC(2026, 3, 10, 10));
   assert.equal(d.soil[0], null);
+});
+
+test('aucune pluie depuis 5 jours → chemins de terre autorisés, même si le sol était détrempé avant', () => {
+  const m = mudIndex(series({ rain: (a) => (a > 130 ? 1.5 : 0), rad: () => 80, hum: () => 88, soil: () => 0.42 }), NOW);
+  assert.equal(m.dry5, true);
+  assert.ok(m.index <= 20, `index ${m.index}`);
+  assert.equal(m.hardShare, 0);
+  assert.ok(!m.wet);
+  assert.match(m.reason, /Aucune pluie depuis 5 jours : chemins de terre praticables/);
+});
+
+test('une vraie pluie dans les 5 derniers jours lève la règle', () => {
+  const m = mudIndex(series({ rain: (a) => (a > 90 && a < 100 ? 0.5 : 0), rad: () => 80, hum: () => 88, soil: () => 0.42 }), NOW);
+  assert.equal(m.dry5, false);
+  assert.ok(m.parts.rain5 >= 1);
+  assert.doesNotMatch(m.reason, /Aucune pluie/);
+});
+
+test('quelques gouttes (moins de 1 mm en 5 jours) ne comptent pas comme de la pluie', () => {
+  assert.equal(mudIndex(series({ rain: (a) => (a === 40 ? 0.9 : 0) }), NOW).dry5, true);
+  assert.equal(mudIndex(series({ rain: (a) => (a === 40 ? 1.5 : 0) }), NOW).dry5, false);
+});
+
+test('dégel : la règle ne s’applique pas (sol meuble sans pluie)', () => {
+  const m = mudIndex(series({ rain: () => 0, temp: (a) => (a > 30 ? -5 : 6) }), NOW);
+  assert.equal(m.dry5, false);
+  assert.match(m.reason, /dégel/);
+});
+
+test('données incomplètes : on ne conclut pas à « pas de pluie »', () => {
+  const d = series({ rain: () => 0 });
+  const keep = d.times.map((t) => t < NOW - 3 * 24 * H || t > NOW - 2 * 24 * H + 5 * H); // trou d'une journée
+  const cut = (arr) => arr.filter((_, i) => keep[i]);
+  const partial = { times: cut(d.times), rain: cut(d.rain), temp: cut(d.temp), hum: cut(d.hum), rad: cut(d.rad), wind: cut(d.wind), snow: cut(d.snow), soil: cut(d.soil) };
+  assert.equal(mudIndex(partial, NOW).dry5, false);
 });

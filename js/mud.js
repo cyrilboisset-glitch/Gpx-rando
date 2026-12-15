@@ -2,6 +2,9 @@
 // pluie pondérée par l'ancienneté, séchage (soleil, vent, chaleur, humidité), humidité du sol,
 // gel / dégel et fonte de neige.
 
+/** Pluie cumulée sur 5 jours en dessous de laquelle on considère qu'il n'a pas plu (mm). */
+export const DRY_MM = 1;
+
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 const sum = (a) => a.reduce((s, x) => s + (x || 0), 0);
 const mean = (a) => (a.length ? sum(a) / a.length : 0);
@@ -96,12 +99,19 @@ export function mudIndex(d, now = Date.now()) {
   }
   index = Math.round(clamp(index, 0, 100));
 
+  // Règle simple : pas une goutte en 5 jours → les chemins de terre sont praticables.
+  // Exceptions : sol gelé / dégel / fonte de neige (le sol peut être meuble sans qu'il ait plu).
+  const r5 = sum(days.slice(-5).map((x) => x.rain));
+  const dry5 = r5 < DRY_MM && !thaw && !(snow > 0.5 && now0.t > 1) && days.slice(-5).every((x) => x.n >= 12);
+  if (dry5 && !frozenNow) index = Math.min(index, 20);
+
   const r4 = sum(days.slice(-4).map((x) => x.rain));
   const r7 = sum(days.map((x) => x.rain));
   const used = r4 >= 1 ? [Math.round(r4), 4] : [Math.round(r7), 7];
-  const rainTxt = used[0] < 1 ? 'Presque pas de pluie depuis 7 jours' : `${used[0]} mm de pluie en ${used[1]} jours`;
+  const rainTxt = dry5 ? 'Aucune pluie depuis 5 jours' : used[0] < 1 ? 'Presque pas de pluie depuis 7 jours' : `${used[0]} mm de pluie en ${used[1]} jours`;
   let verdict;
-  if (note.startsWith('sol gelé')) verdict = note;
+  if (dry5 && !frozenNow) verdict = 'chemins de terre praticables';
+  else if (note.startsWith('sol gelé')) verdict = note;
   else if (index >= 70) verdict = 'sol détrempé, routes calmes et chemins stabilisés conseillés';
   else if (index >= 45) verdict = 'sol humide par endroits, privilégie les chemins stabilisés';
   else if (index >= 25) verdict = 'sol plutôt ressuyé, la plupart des chemins sont praticables';
@@ -111,8 +121,9 @@ export function mudIndex(d, now = Date.now()) {
   return {
     index,
     reason,
-    hardShare: Math.round(clamp(index * 1.1 - 10, 0, 100)),
+    hardShare: dry5 && !frozenNow ? 0 : Math.round(clamp(index * 1.1 - 10, 0, 100)),
     wet: index >= 55,
-    parts: { store: Math.round(store * 10) / 10, soil: lastSoil, rain4: Math.round(r4), rain7: Math.round(r7) },
+    dry5,
+    parts: { rain5: Math.round(r5 * 10) / 10, store: Math.round(store * 10) / 10, soil: lastSoil, rain4: Math.round(r4), rain7: Math.round(r7) },
   };
 }

@@ -94,3 +94,10 @@ Non fait : « privilégier crêtes », « chien autorisé » et les points d'eau
 ## Critères stricts
 
 Un itinéraire hors critères n'est jamais proposé : distance dans la fourchette demandée (bornes incluses), D+ dans la fourchette, part de chemins calmes au moins égale au curseur de tranquillité, vraie boucle (moins de 8 % de chemin repris). Les parcours qui ne respectent pas ces règles sont calculés puis écartés, sans seconde chance « souple ». Si l'altitude IGN, plus précise, sort le D+ de la fourchette à l'ouverture d'une fiche, l'itinéraire est retiré. Mes tracés dessinés à la main ne sont pas concernés. Si rien ne convient, l'appli le dit et indique combien de parcours ont été écartés et pourquoi.
+
+## Mes traces et navigation (v0.8)
+
+- **Règle « pas de pluie depuis 5 jours »** (`js/mud.js`) : en revêtement Auto, si moins de 1 mm de pluie est tombé sur les 5 derniers jours, les chemins de terre sont autorisés (indice de boue plafonné à 20, plus aucune préférence pour le goudron). Exceptions : sol gelé, dégel, fonte de neige, ou historique météo incomplet. Les modes forcés (Goudron, Terre, Mixte) ne changent pas.
+- **Mes traces** (`js/library.js`) : « Enregistrer » sur une fiche (itinéraire généré, dessiné ou importé) la garde dans l'appli (IndexedDB, sur le téléphone). La liste permet de voir, naviguer, exporter en GPX, partager, renommer, retirer. « Importer un GPX » ajoute un fichier existant (trace ou route, points de passage conservés).
+- **Navigation** (`js/navigation.js`) : bouton « Naviguer » sur une fiche ou dans Mes traces. Position GPS accrochée au tracé, distance et D+ restants, heure d'arrivée, barre de progression, alerte rouge et vibration quand on s'écarte de plus de 40 m (3 positions de suite), détection de l'arrivée. L'écran reste allumé. Un aller-retour ou une boucle qui repasse au même endroit ne fait pas sauter la position.
+- **Limites** : le fond de carte demande du réseau (pas de cartes hors ligne : exporter en GPX vers OsmAnd pour un usage sans réseau) ; le suivi GPS s'arrête si l'écran s'éteint ou si l'appli passe en arrière-plan (pas de service en arrière-plan) ; pas de guidage virage par virage.

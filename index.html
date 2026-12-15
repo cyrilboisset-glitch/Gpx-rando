@@ -39,12 +39,30 @@
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
     <symbol id="i-ruler" viewBox="0 0 24 24"><path d="m3.5 16 12.5-12.5 4.5 4.5L8 20.5l-4.5-4.5Z"/><path d="m7.5 12 2 2M10.5 9l2 2M13.5 6l2 2"/></symbol>
     <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4L12 4Z"/><path d="M12 10v4.2M12 16.8v.1"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M7 4h10a1 1 0 0 1 1 1v15l-6-4-6 4V5a1 1 0 0 1 1-1Z"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V5m0 0-4 4m4-4 4 4M5 19.5h14"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4.5h4V7M7 7l.8 12.5h8.4L17 7M10.5 10.5v6M13.5 10.5v6"/></symbol>
     <symbol id="i-mountain" viewBox="0 0 24 24"><path d="m2.5 19 6.5-11 3.5 5.5 2.5-3.5 6.5 9H2.5Z"/></symbol>
   </defs>
 </svg>
 
 <div id="app">
   <div id="map" aria-label="Carte"></div>
+
+  <!-- Navigation sur une trace -->
+  <div id="navBar" class="navbar" hidden>
+    <div class="nstat">
+      <div><b id="nRem">–</b><span>restant</span></div>
+      <div><b id="nUp">–</b><span>D+ restant</span></div>
+      <div><b id="nEta">–</b><span>arrivée</span></div>
+    </div>
+    <div class="nprog"><i id="nProg"></i></div>
+    <p id="nMsg" class="nmsg" role="status">Recherche du signal GPS…</p>
+    <div class="nact">
+      <button id="nCenter" class="btn" type="button"><svg class="ic"><use href="#i-locate"/></svg>Recentrer</button>
+      <button id="nQuit" class="btn" type="button"><svg class="ic"><use href="#i-close"/></svg>Terminer</button>
+    </div>
+  </div>
 
   <!-- Barre de dessin d'un parcours personnel -->
   <div id="drawBar" class="drawbar" hidden>
@@ -205,7 +223,21 @@
         <p id="formError" class="error" role="alert" hidden></p>
         <button id="btnGenerate" class="btn primary big" type="button">Trouver des itinéraires</button>
         <button id="btnDraw" class="btn big" type="button"><svg class="ic"><use href="#i-draw"/></svg>Tracer mon propre parcours</button>
+        <button id="btnLib" class="btn big" type="button"><svg class="ic"><use href="#i-bookmark"/></svg>Mes traces<span id="btnLibCount"></span></button>
         <p class="foot">Routage BRouter · départs Overpass · météo Open-Meteo · altitudes IGN · données © OpenStreetMap</p>
+      </div>
+
+      <!-- ======== Mes traces enregistrées ======== -->
+      <div id="viewLib" hidden>
+        <div class="res-top">
+          <button id="libBack" class="btn ghost" type="button"><svg class="ic"><use href="#i-back"/></svg>Retour</button>
+          <button id="libImport" class="btn ghost" type="button"><svg class="ic"><use href="#i-upload"/></svg>Importer un GPX</button>
+          <input id="fileGpx" type="file" accept=".gpx,application/gpx+xml,application/xml,text/xml,application/octet-stream" multiple hidden>
+        </div>
+        <h2 class="lib-title">Mes traces</h2>
+        <p id="libEmpty" class="info" hidden>Aucune trace enregistrée. Ouvre un itinéraire et touche « Enregistrer », ou importe un fichier GPX.</p>
+        <ul id="libList" class="lib-list"></ul>
+        <p class="foot">Les traces restent sur ce téléphone (stockage de l’appli). Pense à les exporter en GPX si tu désinstalles l’appli.</p>
       </div>
 
       <!-- ======== Vue résultats ======== -->
@@ -252,6 +284,20 @@
       </div>
     </div>
   </section>
+
+  <!-- Nom d'une trace -->
+  <dialog id="dlgName" class="dlg">
+    <form method="dialog">
+      <h2 id="nameTitle">Nom de la trace</h2>
+      <label class="field">Nom
+        <input id="nameInput" type="text" maxlength="80" autocomplete="off">
+      </label>
+      <div class="row gap">
+        <button id="nameOk" class="btn primary" value="ok">Enregistrer</button>
+        <button class="btn" value="cancel">Annuler</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Réglages -->
   <dialog id="dlgSettings" class="dlg">
