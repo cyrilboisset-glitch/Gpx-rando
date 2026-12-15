@@ -146,39 +146,71 @@ export async function findStartCandidates(zone, {
   storage = typeof localStorage !== 'undefined' ? localStorage : null,
   signal,
   timeoutMs = 12000,
+  hedgeMs = 3500,
   rng = Math.random,
 } = {}) {
   const cached = readCache(zone, storage);
   if (cached && cached.length) return { candidates: cached, source: 'cache' };
 
   const body = 'data=' + encodeURIComponent(buildQuery(zone));
-  for (const url of endpoints) {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), timeoutMs);
-    const onAbort = () => ctl.abort();
-    if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    try {
-      const res = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body,
-        signal: ctl.signal,
-      });
-      if (!res.ok) continue;
-      const cands = parseElements(await res.json(), zone);
-      if (cands.length) {
-        writeCache(zone, cands, storage);
-        return { candidates: cands, source: 'overpass' };
-      }
-      break; // zone sans aucun point notable : inutile d'interroger un autre serveur
-    } catch (e) {
-      if (signal && signal.aborted) throw Object.assign(new Error('abort'), { name: 'AbortError' });
-      /* essai suivant */
-    } finally {
-      clearTimeout(timer);
+  // Requêtes « doublées » : si un serveur n'a pas répondu après `hedgeMs`, on interroge le suivant
+  // sans abandonner le premier ; le premier qui répond gagne, les autres sont coupés. Un serveur en
+  // panne (erreur immédiate) passe tout de suite au suivant. Avant : on attendait la fin du délai de chacun.
+  const ABORT = Symbol('abort');
+  const result = await new Promise((resolve) => {
+    const ctls = [];
+    const timers = [];
+    let started = 0;
+    let failed = 0;
+    let done = false;
+    const onAbort = () => finish(ABORT);
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      timers.forEach(clearTimeout);
+      ctls.forEach((c) => c.abort());
       if (signal) signal.removeEventListener('abort', onAbort);
+      resolve(val);
+    };
+    if (signal) {
+      if (signal.aborted) return finish(ABORT);
+      signal.addEventListener('abort', onAbort, { once: true });
     }
+    const launch = () => {
+      if (done || started >= endpoints.length) return;
+      const url = endpoints[started++];
+      const ctl = new AbortController();
+      ctls.push(ctl);
+      const timeout = setTimeout(() => ctl.abort(), timeoutMs);
+      const hedge = started < endpoints.length ? setTimeout(launch, hedgeMs) : null;
+      timers.push(timeout);
+      if (hedge) timers.push(hedge);
+      Promise.resolve()
+        .then(() => fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body, signal: ctl.signal }))
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return parseElements(await res.json(), zone);
+        })
+        .then(
+          (cands) => finish(cands),
+          () => {
+            clearTimeout(timeout);
+            if (hedge) clearTimeout(hedge);
+            failed++;
+            if (done) return;
+            if (started < endpoints.length) launch();
+            else if (failed >= endpoints.length) finish(null);
+          },
+        );
+    };
+    launch();
+  });
+  if (result === ABORT) throw Object.assign(new Error('abort'), { name: 'AbortError' });
+  if (result && result.length) {
+    writeCache(zone, result, storage);
+    return { candidates: result, source: 'overpass' };
   }
+  // zone sans point notable, ou tous les serveurs en échec : points répartis dans la zone
   return { candidates: gridCandidates(zone, 12, rng), source: 'grille' };
 }
 

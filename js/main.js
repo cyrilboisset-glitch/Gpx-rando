@@ -47,7 +47,7 @@ import { drawWeatherChart } from './wxchart.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.8 · navigation et mes traces';
+const APP_VERSION = 'v0.8.1 · calcul accéléré';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -555,6 +555,9 @@ async function generate({ append = false } = {}) {
   setGenBar(append ? 'Recherche d’autres itinéraires…' : 'Recherche des points de départ…', 0.04);
 
   try {
+    // Les départs (Overpass) se cherchent pendant qu'on prépare le sol et le profil : deux attentes en parallèle.
+    const startsP = S.start ? null : findStartCandidates(zone, { signal: ctl.signal });
+    if (startsP) startsP.catch(() => {});
     // 0. Sol (météo des 7 derniers jours) et profil de routage « rando calme »
     setGenBar('Analyse du sol et préparation du profil…', 0.03);
     const surf = await resolveSurface(zone, ctl.signal);
@@ -582,7 +585,7 @@ async function generate({ append = false } = {}) {
     if (S.start) {
       starts = [{ ...S.start, label: 'Départ imposé' }];
     } else {
-      const found = await findStartCandidates(zone, { signal: ctl.signal });
+      const found = await startsP;
       source = found.source;
       starts = pickSpread(found.candidates, Math.max(want, 8));
       if (source === 'grille') {
@@ -1020,17 +1023,34 @@ const profStore = () => {
 };
 const profKey = (o) => `${S.brouterUrl || DEFAULT_BROUTER_URL}|${profileKey(o)}`;
 /** Envoie (une fois par réglage) le profil « rando calme » au serveur BRouter ; renvoie son identifiant. */
+const profInflight = new Map(); // envois de profil en cours (clé → promesse) : jamais deux fois le même
+
 async function ensureProfile(opts, signal) {
   const key = profKey(opts);
-  const store = profStore();
-  const hit = store[key];
+  const hit = profStore()[key];
   if (hit && Date.now() - hit.t < 6 * 3600000) return hit.id;
+  let p = profInflight.get(key);
+  if (!p) {
+    p = uploadProfile(opts, key).finally(() => profInflight.delete(key));
+    profInflight.set(key, p);
+  }
+  if (!signal) return p;
+  // L'utilisateur peut arrêter la recherche sans interrompre un envoi partagé avec la préparation en tâche de fond.
+  return Promise.race([
+    p,
+    new Promise((_, reject) => {
+      const abort = () => reject(Object.assign(new Error('abort'), { name: 'AbortError' }));
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    }),
+  ]);
+}
+
+async function uploadProfile(opts, key) {
   const base = S.brouterUrl || DEFAULT_BROUTER_URL;
   // Serveur public parfois très lent : au-delà de 25 s on renonce au profil personnalisé.
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 25000);
-  const onAbort = () => ctl.abort();
-  if (signal) signal.addEventListener('abort', onAbort, { once: true });
   let res;
   try {
     res = await fetch(`${base}/profile`, {
@@ -1039,18 +1059,17 @@ async function ensureProfile(opts, signal) {
       headers: { 'Content-Type': 'text/plain' },
       signal: ctl.signal,
     });
-  } catch (e) {
-    if (signal && signal.aborted) throw e; // arrêt demandé par l'utilisateur
+  } catch {
     throw new Error('profil : serveur trop lent ou injoignable');
   } finally {
     clearTimeout(timer);
-    if (signal) signal.removeEventListener('abort', onAbort);
   }
   const j = await res.json().catch(() => ({}));
   if (!res.ok || !j.profileid) throw new Error(j.error || `profil refusé (${res.status})`);
-  store[key] = { id: j.profileid, t: Date.now() };
+  const fresh = profStore();
+  fresh[key] = { id: j.profileid, t: Date.now() };
   try {
-    localStorage.setItem('rando-calme:profs', JSON.stringify(store));
+    localStorage.setItem('rando-calme:profs', JSON.stringify(fresh));
   } catch { /* quota */ }
   return j.profileid;
 }
@@ -2023,3 +2042,16 @@ showView('form');
 if (!nativeBridge && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
+
+// Préparation en tâche de fond : le profil de routage est envoyé au serveur (jusqu'à 30 s les jours de charge)
+// avant même que tu touches « Trouver des itinéraires ». Sans effet si le profil est déjà prêt (valable 6 h).
+setTimeout(async () => {
+  const zone = currentZone();
+  if (!zone || navigator.onLine === false) return;
+  // Parkings et départs de sentier de la zone (mis en cache), pendant que le profil se prépare.
+  if (!S.start) findStartCandidates(zone).catch(() => {});
+  try {
+    const surf = await resolveSurface(zone);
+    await ensureProfile(profileOpts(surf));
+  } catch { /* sans importance : la recherche le refera */ }
+}, 2500);

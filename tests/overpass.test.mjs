@@ -78,3 +78,43 @@ test('findStartCandidates : Overpass, cache, puis repli grille', async () => {
   assert.equal(d.source, 'grille');
   assert.ok(d.candidates.length >= 5);
 });
+
+test('findStartCandidates : serveur lent → le suivant est interrogé sans attendre le délai complet', async () => {
+  const urls = [];
+  let abortedFirst = false;
+  const fetchImpl = (url, init) => {
+    urls.push(url);
+    if (urls.length === 1) {
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => { abortedFirst = true; reject(Object.assign(new Error('abort'), { name: 'AbortError' })); }));
+    }
+    return Promise.resolve({ ok: true, json: async () => sample });
+  };
+  const t0 = Date.now();
+  const r = await findStartCandidates(zone, { fetchImpl, storage: null, endpoints: ['https://lent', 'https://rapide'], hedgeMs: 30, timeoutMs: 5000 });
+  assert.equal(r.source, 'overpass');
+  assert.deepEqual(urls, ['https://lent', 'https://rapide']);
+  assert.ok(Date.now() - t0 < 1000, 'n’a pas attendu le délai du serveur lent');
+  assert.equal(abortedFirst, true, 'le serveur lent est coupé');
+});
+
+test('findStartCandidates : un serveur qui répond vite n’en déclenche pas un second', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => { urls.push(url); return { ok: true, json: async () => sample }; };
+  await findStartCandidates(zone, { fetchImpl, storage: null, endpoints: ['https://a', 'https://b'], hedgeMs: 50 });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual(urls, ['https://a']);
+});
+
+test('findStartCandidates : abandon demandé → AbortError', async () => {
+  const ctl = new AbortController();
+  const fetchImpl = (url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('abort'))));
+  const p = findStartCandidates(zone, { fetchImpl, storage: null, endpoints: ['https://a'], signal: ctl.signal });
+  setTimeout(() => ctl.abort(), 20);
+  await assert.rejects(p, (e) => e.name === 'AbortError');
+});
+
+test('findStartCandidates : tous les serveurs lents → repli grille après le délai', async () => {
+  const fetchImpl = (url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('abort'))));
+  const r = await findStartCandidates(zone, { fetchImpl, storage: null, endpoints: ['https://a', 'https://b'], hedgeMs: 20, timeoutMs: 80 });
+  assert.equal(r.source, 'grille');
+});

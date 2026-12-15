@@ -80,9 +80,10 @@ export function createBRouterClient({
   fetchImpl = (...a) => fetch(...a),
   signal,
   retries = 3,
-  retryDelay = 2000,
+  retryDelay = 1200,
 } = {}) {
   let profileIdx = 0;
+  let transients = 0; // requêtes refusées / tuées par le serveur (il sature) : sert à ralentir le rythme
   const sleep = (ms) =>
     new Promise((resolve, reject) => {
       const t = setTimeout(resolve, ms);
@@ -101,6 +102,7 @@ export function createBRouterClient({
         return await once(waypoints, alt, profile, nogos);
       } catch (e) {
         const transient = e instanceof RouteError && (e.code === 'timeout' || e.code === 'busy');
+        if (transient) transients++;
         if (!transient || attempt >= retries) throw e;
         await sleep(retryDelay * (attempt + 1));
       }
@@ -139,6 +141,9 @@ export function createBRouterClient({
   }
 
   return {
+    get transientCount() {
+      return transients;
+    },
     get profile() {
       return profiles[Math.min(profileIdx, profiles.length - 1)];
     },
@@ -251,13 +256,17 @@ export const MAX_LOOP_OVERLAP = 0.08;
 export async function buildLoop(client, {
   start, zone, target, brg, rng = Math.random, tolerance = 0.15,
   maxOverlap = MAX_LOOP_OVERLAP, maxRelError = MAX_REL_ERROR, attempts = 3, variety = 0,
+  calib = 1, report = () => {}, hopeless = () => false,
 }) {
   const wobble = [0, 1, 2].map(() => (rng() - 0.5) * (0.24 + variety * 0.3));
   const stretch = 1 + (rng() - 0.5) * variety * 1.2; // variety 0 = cercle régulier
   brg = steer(zone, start, brg, target / (Math.PI * DETOUR) / 0.85);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.85;
-  let diam = Math.min(target / (Math.PI * DETOUR), cap);
+  // `calib` : rapport mesuré sur les itinéraires précédents entre distance réelle et distance visée
+  // (les chemins serpentent plus ou moins selon la région) : le 1er essai tombe plus près de la cible.
+  const free = target / (Math.PI * DETOUR) / calib <= cap;
+  let diam = Math.min(target / (Math.PI * DETOUR) / calib, cap);
   if (diam < 300) return null;
 
   let best = null;
@@ -275,6 +284,7 @@ export async function buildLoop(client, {
         }
       }
     }
+    if (attempt === 0 && free && overlap <= maxOverlap) report((r.distance / target) * calib);
     // Le tracé réel peut déborder légèrement de la zone (tolérance de 150 m).
     const out = outsideFraction(zone, r.coords, 150);
     if (out > 0.02) {
@@ -286,6 +296,7 @@ export async function buildLoop(client, {
       diam *= attempt % 2 ? 1.25 : 0.8;
       continue;
     }
+    if (hopeless(r)) return null; // D+ ou calme hors de portée : inutile d'insister sur ce départ
     const rel = Math.abs(r.distance - target) / target;
     if (!best || rel < best.rel) best = { ...r, waypoints: wps, rel, overlap };
     if (rel <= tolerance) break;
@@ -322,18 +333,20 @@ const MAX_REL_ERROR = 0.4;
 const acceptable = (best, max = MAX_REL_ERROR) => (best && best.rel <= max ? best : null);
 
 /** Un aller-retour dans la direction `brg`. */
-export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.15, maxRelError = MAX_REL_ERROR, attempts = 3 }) {
+export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.15, maxRelError = MAX_REL_ERROR, attempts = 3, calib = 1, report = () => {} }) {
   const half = target / 2;
   brg = steer(zone, start, brg, half / DETOUR / 0.92);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.92;
-  let d = Math.min(half / DETOUR, cap);
+  const free = half / DETOUR / calib <= cap;
+  let d = Math.min(half / DETOUR / calib, cap);
   if (d < 200) return null;
 
   let best = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
     const turn = destination(start, brg, d);
     const r = await client.route([start, turn]);
+    if (attempt === 0 && free) report((r.distance / half) * calib);
     const out = outsideFraction(zone, r.coords, 150);
     if (out > 0.02) {
       d *= 0.8;
@@ -358,22 +371,25 @@ export async function buildOutAndBack(client, { start, zone, target, brg, tolera
 }
 
 /** Un trajet A → B : B est choisi automatiquement dans la direction `brg`. */
-export async function buildAB(client, { start, zone, target, brg, tolerance = 0.2, maxRelError = MAX_REL_ERROR, attempts = 3 }) {
+export async function buildAB(client, { start, zone, target, brg, tolerance = 0.2, maxRelError = MAX_REL_ERROR, attempts = 3, calib = 1, report = () => {}, hopeless = () => false }) {
   brg = steer(zone, start, brg, target / DETOUR / 0.92);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.92;
-  let d = Math.min(target / DETOUR, cap);
+  const free = target / DETOUR / calib <= cap;
+  let d = Math.min(target / DETOUR / calib, cap);
   if (d < 300) return null;
 
   let best = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
     const end = pullIntoZone(zone, start, destination(start, brg, d));
     const r = cleanRoute(await client.route([start, end]));
+    if (attempt === 0 && free) report((r.distance / target) * calib);
     const out = outsideFraction(zone, r.coords, 150);
     if (out > 0.02) {
       d *= 0.8;
       continue;
     }
+    if (hopeless(r)) return null;
     const rel = Math.abs(r.distance - target) / target;
     if (!best || rel < best.rel) best = { ...r, rel };
     if (rel <= tolerance) break;
@@ -409,7 +425,7 @@ export async function generateRoutes(client, opts) {
     minCalm = 0, // part minimale de chemins calmes (0-1) ; en dessous, le parcours est rejeté
     level = 'moyen',
     count = 8,
-    concurrency = 2, // le serveur public tue les requêtes quand on le charge trop
+    concurrency = 2, // à 3, le serveur public refuse plus de requêtes qu'il n'en traite : mesuré
     rng = Math.random,
     onProgress = () => {},
     onRoute = () => {},
@@ -454,6 +470,26 @@ export async function generateRoutes(client, opts) {
   let fatal = false;
   let netFails = 0;
 
+  // Étalonnage : rapport distance réelle / distance visée mesuré sur les premiers essais, par type.
+  const calib = { loop: 1, 'out-back': 1, ab: 1 };
+  const samples = { loop: [], 'out-back': [], ab: [] };
+  const report = (type, k) => {
+    if (!Number.isFinite(k)) return;
+    const a = samples[type];
+    a.push(clamp(k, 0.5, 2));
+    const recent = a.slice(-6).sort((x, y) => x - y);
+    calib[type] = recent[Math.floor(recent.length / 2)];
+  };
+  // Rythme : 3 calculs en parallèle ; si le serveur refuse ou tue des requêtes, on passe à 2 puis à 1.
+  let limit = concurrency;
+  const baseTransient = typeof client.transientCount === 'number' ? client.transientCount : 0;
+  const adaptLimit = () => {
+    if (typeof client.transientCount !== 'number') return;
+    const hits = client.transientCount - baseTransient;
+    const want = hits >= 5 ? 1 : hits >= 2 ? 2 : concurrency;
+    if (want < limit) limit = want;
+  };
+
   const classifyFail = (e) => {
     if (!(e instanceof RouteError)) return 'other';
     if (['timeout', 'busy'].includes(e.code)) return 'overloaded';
@@ -475,8 +511,10 @@ export async function generateRoutes(client, opts) {
     let next = 0;
     onProgress({ done: results.length, total: count });
 
-    const worker = async () => {
+    const worker = async (w = 0) => {
       while (!fatal && !(signal && signal.aborted) && results.length < count) {
+        adaptLimit();
+        if (w >= limit) return; // serveur chargé : ce calculateur s'arrête, les autres continuent
         const i = next++;
         if (i >= nJobs) return;
         const job = jobs[i];
@@ -488,7 +526,22 @@ export async function generateRoutes(client, opts) {
           try {
             // Plus on a déjà essayé, plus les formes de boucles sont variées.
             const variety = Math.min(1, 0.35 + (i / Math.max(1, count)) * 0.4);
-            const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng, variety, ...extra });
+            let hp = false;
+            const hopeless = (rt) => {
+              if (rt.distance > target * 1.15) return false; // trop long : en raccourcissant, le D+ peut rentrer dans la fourchette
+              let why = null;
+              if (rt.ascent > ascMax * 1.6) why = 'ascent';
+              else if (minCalm > 0) {
+                const a = analyzeRoute(rt.coords);
+                if (a && a.calmShare < minCalm - 0.3) why = 'calm';
+              }
+              if (why) {
+                hp = true;
+                stats.rejected[why]++;
+              }
+              return !!why;
+            };
+            const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng, variety, calib: calib[job.type], report: (x) => report(job.type, x), hopeless, ...extra });
             if (r && (results.some((x) => isDuplicate(r.coords, x.coords)) || existing.some((c) => isDuplicate(r.coords, c)))) {
               stats.duplicates++; // quasi identique à une variante déjà trouvée : on tente un autre départ / sens
               continue;
@@ -499,7 +552,7 @@ export async function generateRoutes(client, opts) {
               if (push(r, { type: job.type, start: { lat: s.lat, lon: s.lon }, startLabel: labelOf(s), bearing: Math.round(job.brg), overlap: r.overlap })) break;
               continue; // hors critères : on essaie un autre départ / sens
             }
-            stats.noLoop++;
+            if (!hp) stats.noLoop++;
           } catch (e) {
             if (e && e.name === 'AbortError') throw e;
             const kind = classifyFail(e);
@@ -521,7 +574,7 @@ export async function generateRoutes(client, opts) {
         onProgress({ done: Math.min(results.length, count), total: count });
       }
     };
-    await Promise.all(Array.from({ length: Math.min(concurrency, nJobs) }, worker));
+    await Promise.all(Array.from({ length: Math.min(concurrency, nJobs) }, (_, w) => worker(w)));
   };
 
   await pass(Math.ceil(count * 2));

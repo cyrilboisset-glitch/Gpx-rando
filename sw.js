@@ -1,6 +1,6 @@
 // Service worker : met l'application en cache pour un lancement instantané et hors ligne.
 // Les tuiles de carte et les appels de routage / météo ne sont jamais interceptés.
-const CACHE = 'rando-calme-v11';
+const CACHE = 'rando-calme-v12';
 const SHELL = [
   './',
   'index.html',
