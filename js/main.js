@@ -546,8 +546,15 @@ function makeGpx(v) {
   return { xml, name, filename: gpxFileName(`${TYPE_NAMES[v.type]} ${Math.round(v.distance / 1000)} km ${stamp} v${v.id}`) };
 }
 
+// Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
+const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
+
 function downloadGpx(v) {
   const { xml, filename } = makeGpx(v);
+  if (nativeBridge) {
+    nativeBridge.saveGpx(filename, xml); // affiche son propre message
+    return;
+  }
   const url = URL.createObjectURL(new Blob([xml], { type: 'application/gpx+xml' }));
   const a = document.createElement('a');
   a.href = url;
@@ -561,6 +568,10 @@ function downloadGpx(v) {
 
 async function shareGpx(v) {
   const { xml, name, filename } = makeGpx(v);
+  if (nativeBridge) {
+    nativeBridge.shareGpx(filename, xml, name);
+    return;
+  }
   // Chrome Android n'accepte que certains types MIME : on essaie GPX puis texte brut.
   for (const type of ['application/gpx+xml', 'text/plain']) {
     const file = new File([xml], filename, { type });
@@ -596,6 +607,6 @@ refreshForm();
 refreshMapOverlays({ fit: !S.view && !!S.start });
 showView('form');
 
-if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+if (!nativeBridge && 'serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }

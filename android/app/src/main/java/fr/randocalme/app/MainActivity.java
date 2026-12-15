@@ -1,0 +1,193 @@
+package fr.randocalme.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.MediaStore;
+import android.view.ViewGroup;
+import android.webkit.GeolocationPermissions;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Toast;
+
+import androidx.core.content.FileProvider;
+import androidx.webkit.WebViewAssetLoader;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Coquille native : charge l'appli web embarquée (assets) dans une WebView et expose
+ * à JavaScript la position, l'enregistrement dans Téléchargements et le partage de GPX.
+ */
+public class MainActivity extends Activity {
+    private static final String HOST = "appassets.androidplatform.net";
+    private static final int REQ_LOCATION = 42;
+
+    private WebView web;
+    private GeolocationPermissions.Callback pendingGeoCb;
+    private String pendingGeoOrigin;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                .setDomain(HOST)
+                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                .build();
+
+        web = new WebView(this);
+        web.setBackgroundColor(Color.parseColor("#DFE7DF"));
+        web.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(web);
+
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setGeolocationEnabled(true);
+        s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setMediaPlaybackRequiresUserGesture(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+
+        web.addJavascriptInterface(new Bridge(), "AndroidBridge");
+
+        web.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+                return loader.shouldInterceptRequest(req.getUrl());
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                Uri u = req.getUrl();
+                if (HOST.equals(u.getHost())) return false;
+                // Liens externes (attributions des cartes…) : navigateur du téléphone.
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, u));
+                } catch (Exception ignored) { }
+                return true;
+            }
+        });
+
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback cb) {
+                if (hasLocationPermission()) {
+                    cb.invoke(origin, true, false);
+                } else {
+                    pendingGeoCb = cb;
+                    pendingGeoOrigin = origin;
+                    requestPermissions(new String[]{
+                            Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION}, REQ_LOCATION);
+                }
+            }
+        });
+
+        if (savedInstanceState != null) {
+            web.restoreState(savedInstanceState);
+        } else {
+            web.loadUrl("https://" + HOST + "/assets/index.html");
+        }
+    }
+
+    private boolean hasLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(code, perms, results);
+        if (code == REQ_LOCATION && pendingGeoCb != null) {
+            pendingGeoCb.invoke(pendingGeoOrigin, hasLocationPermission(), false);
+            pendingGeoCb = null;
+            pendingGeoOrigin = null;
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        web.saveState(out);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (web.canGoBack()) web.goBack();
+        else super.onBackPressed();
+    }
+
+    private void toast(final String msg) {
+        runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+    }
+
+    private static String safeName(String name) {
+        String n = name == null ? "trace.gpx" : name.replaceAll("[^A-Za-z0-9._-]", "_");
+        return n.endsWith(".gpx") ? n : n + ".gpx";
+    }
+
+    /** Méthodes appelables depuis JavaScript (window.AndroidBridge). */
+    private class Bridge {
+        /** Enregistre le GPX dans le dossier Téléchargements. */
+        @JavascriptInterface
+        public boolean saveGpx(String filename, String content) {
+            try {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.Downloads.DISPLAY_NAME, safeName(filename));
+                v.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+                v.put(MediaStore.Downloads.RELATIVE_PATH, "Download");
+                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (uri == null) throw new IllegalStateException("insertion impossible");
+                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                    os.write(content.getBytes(StandardCharsets.UTF_8));
+                }
+                toast("Enregistré dans Téléchargements : " + safeName(filename));
+                return true;
+            } catch (Exception e) {
+                toast("Échec de l'enregistrement : " + e.getMessage());
+                return false;
+            }
+        }
+
+        /** Ouvre la feuille de partage Android avec le fichier GPX. */
+        @JavascriptInterface
+        public boolean shareGpx(String filename, String content, String title) {
+            try {
+                File dir = new File(getCacheDir(), "shared");
+                if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("dossier");
+                File f = new File(dir, safeName(filename));
+                try (FileOutputStream fos = new FileOutputStream(f)) {
+                    fos.write(content.getBytes(StandardCharsets.UTF_8));
+                }
+                Uri uri = FileProvider.getUriForFile(MainActivity.this, "fr.randocalme.app.files", f);
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("application/gpx+xml");
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.putExtra(Intent.EXTRA_SUBJECT, title);
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                final Intent chooser = Intent.createChooser(send, "Partager la trace GPX");
+                runOnUiThread(() -> startActivity(chooser));
+                return true;
+            } catch (Exception e) {
+                toast("Échec du partage : " + e.getMessage());
+                return false;
+            }
+        }
+    }
+}

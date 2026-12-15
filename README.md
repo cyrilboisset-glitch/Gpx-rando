@@ -21,6 +21,19 @@ l'installation et le mode hors ligne fonctionnent. Le plus simple : GitHub Pages
 2. Ouvrir l'adresse `https://<utilisateur>.github.io/Gpx-rando/` dans Chrome sur le téléphone.
 3. Menu ⋮ → *Installer l'application* (ou *Ajouter à l'écran d'accueil*).
 
+## APK Android
+
+`dist/rando-calme-etape1.apk` : coquille WebView qui embarque l'appli web (aucun hébergement nécessaire) et ajoute les
+passerelles natives (position, enregistrement dans Téléchargements, partage du GPX). Android 10 minimum.
+
+```bash
+export ANDROID_HOME=/chemin/vers/android-sdk   # platforms;android-34 + build-tools;34.0.0
+cd android && gradle assembleRelease           # → app/build/outputs/apk/release/app-release.apk
+```
+
+La clé `android/debug.keystore` est une clé de développement publique, volontairement versionnée : toutes les
+versions de l'APK portent la même signature et s'installent par-dessus la précédente.
+
 ## Tester en local
 
 ```bash
