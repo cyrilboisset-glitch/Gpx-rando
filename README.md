@@ -101,3 +101,11 @@ Un itinéraire hors critères n'est jamais proposé : distance dans la fourchett
 - **Mes traces** (`js/library.js`) : « Enregistrer » sur une fiche (itinéraire généré, dessiné ou importé) la garde dans l'appli (IndexedDB, sur le téléphone). La liste permet de voir, naviguer, exporter en GPX, partager, renommer, retirer. « Importer un GPX » ajoute un fichier existant (trace ou route, points de passage conservés).
 - **Navigation** (`js/navigation.js`) : bouton « Naviguer » sur une fiche ou dans Mes traces. Position GPS accrochée au tracé, distance et D+ restants, heure d'arrivée, barre de progression, alerte rouge et vibration quand on s'écarte de plus de 40 m (3 positions de suite), détection de l'arrivée. L'écran reste allumé. Un aller-retour ou une boucle qui repasse au même endroit ne fait pas sauter la position.
 - **Limites** : le fond de carte demande du réseau (pas de cartes hors ligne : exporter en GPX vers OsmAnd pour un usage sans réseau) ; le suivi GPS s'arrête si l'écran s'éteint ou si l'appli passe en arrière-plan (pas de service en arrière-plan) ; pas de guidage virage par virage.
+
+## Calcul accéléré (v0.8.1)
+
+- **Préparation en parallèle** : la recherche des points de départ (Overpass) et l'envoi du profil de routage à BRouter se font en même temps, au lieu de l'un après l'autre. Un même profil n'est jamais envoyé deux fois.
+- **Préchauffage** : 2,5 s après l'ouverture de l'appli, elle cherche déjà les départs de la zone et envoie le profil. Au clic sur « Générer », le premier calcul démarre tout de suite.
+- **Requêtes Overpass doublées** : si un serveur ne répond pas en 3,5 s, le suivant est interrogé en parallèle et le premier qui répond l'emporte.
+- **Essayé et abandonné** : trois calculs BRouter en parallèle (le serveur public en refuse davantage, sans gain de temps) et une calibration de la distance avec abandon anticipé (aucun gain mesurable).
+- **Limite** : le goulot reste le serveur public brouter.de, lent et variable (en montagne, plusieurs minutes). Un BRouter auto-hébergé, à renseigner dans les Réglages, supprime cette variabilité.
