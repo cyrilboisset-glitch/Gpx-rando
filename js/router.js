@@ -239,8 +239,6 @@ export function cleanRoute(input) {
 
 /** Une vraie boucle ne repasse (presque) jamais au même endroit : au-delà, c'est un « têtard ». */
 export const MAX_LOOP_OVERLAP = 0.08;
-/** Seuil de la 2e chance, quand aucune boucle franche n'a été trouvée. */
-const RELAXED_OVERLAP = 0.25;
 
 /**
  * Une boucle dans la direction `brg`.
@@ -396,7 +394,7 @@ const RETRY_NEXT_START = ['island', 'noroute'];
  * - `count`   : nombre total de propositions visées, réparties entre les types
  *
  * Chaque variante : { id, type, start, startLabel, coords, distance, ascent, descent,
- *                     duration, waypoints[], flags[] }. `onRoute(v)` est appelé dès qu'une
+ *                     duration, waypoints[], }. `onRoute(v)` est appelé dès qu'une
  * variante est prête (affichage progressif).
  */
 export async function generateRoutes(client, opts) {
@@ -408,6 +406,7 @@ export async function generateRoutes(client, opts) {
     distMax,
     ascMin = 0,
     ascMax = Infinity,
+    minCalm = 0, // part minimale de chemins calmes (0-1) ; en dessous, le parcours est rejeté
     level = 'moyen',
     count = 8,
     concurrency = 2, // le serveur public tue les requêtes quand on le charge trop
@@ -437,20 +436,21 @@ export async function generateRoutes(client, opts) {
       analysis: analyzeRoute(r.coords),
       ...extra,
     };
-    const km = v.distance / 1000;
-    const fmt = (x) => x.toFixed(1).replace('.', ',');
-    // En A → B la distance est dictée par les deux points : seules les boucles / allers-retours la visent.
-    if (type !== 'ab' && km < distMin * 0.85) v.flags.push(`Plus court que prévu (${fmt(km)} km)`);
-    if (type !== 'ab' && km > distMax * 1.15) v.flags.push(`Plus long que prévu (${fmt(km)} km)`);
-    if (v.ascent < ascMin) v.flags.push(`D+ sous le minimum (${v.ascent} m)`);
-    if (v.ascent > ascMax) v.flags.push(`D+ au-dessus du maximum (${v.ascent} m)`);
+    // Règle absolue : jamais d'itinéraire hors des critères demandés (distance, D+, calme).
+    const why = outOfCriteria(v, { distMin, distMax, ascMin, ascMax, minCalm });
+    if (why) {
+      stats.rejected[why]++;
+      return null;
+    }
     results.push(v);
     onRoute(v);
     return v;
   };
 
   // Bilan des essais : sert à expliquer à l'utilisateur pourquoi rien n'est sorti.
-  const stats = { tried: 0, duplicates: 0, noLoop: 0, tooFar: 0, overloaded: 0, offline: 0, isolated: 0, other: 0, relaxed: false };
+  const stats = { tried: 0, duplicates: 0, noLoop: 0, tooFar: 0, overloaded: 0, offline: 0, isolated: 0, other: 0, retried: false, rejected: { distance: 0, ascent: 0, calm: 0 } };
+  // Fenêtre de distance acceptée, en relatif : sert à régler la précision des constructeurs.
+  const relWin = Math.max(0.05, (distMax - distMin) / (distMin + distMax));
   let fatal = false;
   let netFails = 0;
 
@@ -462,11 +462,8 @@ export async function generateRoutes(client, opts) {
     return 'other';
   };
 
-  /**
-   * Une passe de calcul. En mode `relaxed` (2e chance quand la passe stricte n'a rien donné),
-   * on accepte un peu de chemin repris et un écart de distance plus large — signalés sur la fiche.
-   */
-  const pass = async (relaxed, nJobs) => {
+  /** Une passe de calcul. Les critères restent les mêmes à chaque passe. */
+  const pass = async (nJobs) => {
     const base = rng() * 360;
     const order = shuffleStarts(starts, rng);
     const jobs = Array.from({ length: nJobs }, (_, i) => ({
@@ -474,7 +471,7 @@ export async function generateRoutes(client, opts) {
       startIdx: i % order.length,
       brg: wrap360(base + i * 137.5 + (rng() - 0.5) * 20), // angle d'or : directions bien réparties
     }));
-    const extra = relaxed ? { maxOverlap: RELAXED_OVERLAP, maxRelError: 0.6, attempts: 4 } : {};
+    const extra = { maxRelError: relWin, tolerance: Math.min(0.15, Math.max(0.03, relWin * 0.8)), attempts: 4 };
     let next = 0;
     onProgress({ done: results.length, total: count });
 
@@ -499,12 +496,8 @@ export async function generateRoutes(client, opts) {
             if (r && results.length >= count) break; // un autre calcul parallèle a déjà comblé le quota
             if (r) {
               netFails = 0;
-              const flags = [];
-              if (relaxed && job.type === 'loop' && r.overlap > MAX_LOOP_OVERLAP) {
-                flags.push(`Boucle imparfaite : ${Math.round(r.overlap * 100)} % de chemin repris`);
-              }
-              push(r, { type: job.type, start: { lat: s.lat, lon: s.lon }, startLabel: labelOf(s), bearing: Math.round(job.brg), overlap: r.overlap, flags });
-              break;
+              if (push(r, { type: job.type, start: { lat: s.lat, lon: s.lon }, startLabel: labelOf(s), bearing: Math.round(job.brg), overlap: r.overlap })) break;
+              continue; // hors critères : on essaie un autre départ / sens
             }
             stats.noLoop++;
           } catch (e) {
@@ -531,21 +524,43 @@ export async function generateRoutes(client, opts) {
     await Promise.all(Array.from({ length: Math.min(concurrency, nJobs) }, worker));
   };
 
-  await pass(false, Math.ceil(count * 1.8));
-  // Rien (ou presque) de convenable : deuxième chance, plus souple, plutôt que de laisser l'écran vide.
+  await pass(Math.ceil(count * 2));
+  // Presque rien : une 2e passe avec d'autres directions, mais les mêmes critères.
   if (results.length < Math.min(2, count) && !fatal && !(signal && signal.aborted)) {
-    stats.relaxed = true;
-    await pass(true, Math.ceil(count * 1.4));
+    stats.retried = true;
+    await pass(Math.ceil(count * 1.4));
   }
   return { routes: results, errors, stats };
+}
+
+/**
+ * Un parcours respecte-t-il les critères ? Retourne null s'il les respecte, sinon la raison
+ * ('distance' | 'ascent' | 'calm'). Pas de tolérance : la fourchette demandée est la règle.
+ */
+export function outOfCriteria(v, { distMin, distMax, ascMin = 0, ascMax = Infinity, minCalm = 0 }) {
+  const km = v.distance / 1000;
+  if (km < distMin - 1e-9 || km > distMax + 1e-9) return 'distance';
+  if (v.ascent < ascMin || v.ascent > ascMax) return 'ascent';
+  if (minCalm > 0 && v.analysis && v.analysis.calmShare + 1e-9 < minCalm) return 'calm';
+  return null;
 }
 
 /** Message clair quand aucun itinéraire n'a pu être calculé. */
 export function explainEmpty(stats, errors = []) {
   if (stats && stats.tried) {
     if (stats.offline >= stats.noLoop && stats.offline > stats.overloaded) return explainError(errors[0] || new RouteError('', { code: 'network' }));
-    if (stats.overloaded >= Math.max(stats.noLoop, stats.isolated)) {
+    const rjAll = stats.rejected ? stats.rejected.distance + stats.rejected.ascent + stats.rejected.calm : 0;
+    if (stats.overloaded > 0 && stats.overloaded >= Math.max(stats.noLoop, stats.isolated, rjAll)) {
       return `Le serveur de routage est saturé (${stats.overloaded} essais refusés sur ${stats.tried}). Réessaie dans une minute, ou réduis la distance.`;
+    }
+    const rj = stats.rejected || { distance: 0, ascent: 0, calm: 0 };
+    const rejected = rj.distance + rj.ascent + rj.calm;
+    if (rejected && rejected >= (stats.noLoop || 0)) {
+      const why = [];
+      if (rj.distance) why.push(`${rj.distance} hors de la distance demandée`);
+      if (rj.ascent) why.push(`${rj.ascent} hors de la fourchette de D+`);
+      if (rj.calm) why.push(`${rj.calm} pas assez calmes`);
+      return `Aucun itinéraire ne respecte tes critères : ${rejected} parcours calculés puis écartés (${why.join(', ')}). Élargis la fourchette de distance ou de D+, baisse la tranquillité, ou agrandis la zone.`;
     }
     const parts = [];
     if (stats.noLoop) parts.push(`${stats.noLoop} départs sans parcours convenable`);

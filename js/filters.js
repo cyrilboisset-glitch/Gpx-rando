@@ -59,11 +59,11 @@ export function passes(v, f) {
 
 export const filterVariants = (list, f) => list.filter((v) => passes(v, f));
 
-/** Écart à la distance visée ; les parcours « hors critères » passent après, mes tracés avant. */
+/** Écart à la distance visée ; mes tracés passent avant. */
 export function relevance(v, target) {
   if (v.type === 'custom') return -1e9;
   const gap = v.type === 'ab' ? 0.5 * Math.abs(v.distance - target) : Math.abs(v.distance - target);
-  return gap + (v.flags && v.flags.length ? 1e6 : 0);
+  return gap;
 }
 
 const missingLast = (x, dir = 1) => (x == null ? Infinity : dir * x);

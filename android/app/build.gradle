@@ -10,8 +10,8 @@ android {
         applicationId 'fr.randocalme.app'
         minSdk 29          // Android 10+ (le Xiaomi 14T est en Android 14)
         targetSdk 34
-        versionCode 9
-        versionName '0.7-variantes'
+        versionCode 10
+        versionName '0.7.1-criteres'
     }
 
     // Clé de signature de développement (publique, volontairement dans le dépôt) :

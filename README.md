@@ -90,3 +90,7 @@ tests/                         tests Node (`node --test`)
 - **SCAN 25** : champ « Clé IGN » dans les réglages ; ajoute un fond au bouton des fonds de carte (service privé de la Géoplateforme, couche `GEOGRAPHICALGRIDSYSTEMS.MAPS`, non vérifiée sans clé).
 
 Non fait : « privilégier crêtes », « chien autorisé » et les points d'eau comme critère de routage (BRouter ne sait pas les exprimer).
+
+## Critères stricts
+
+Un itinéraire hors critères n'est jamais proposé : distance dans la fourchette demandée (bornes incluses), D+ dans la fourchette, part de chemins calmes au moins égale au curseur de tranquillité, vraie boucle (moins de 8 % de chemin repris). Les parcours qui ne respectent pas ces règles sont calculés puis écartés, sans seconde chance « souple ». Si l'altitude IGN, plus précise, sort le D+ de la fourchette à l'ouverture d'une fiche, l'itinéraire est retiré. Mes tracés dessinés à la main ne sont pas concernés. Si rien ne convient, l'appli le dit et indique combien de parcours ont été écartés et pourquoi.

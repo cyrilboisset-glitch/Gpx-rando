@@ -99,17 +99,47 @@ test('aller-retour : symétrique, distance doublée, demi-tour renseigné', asyn
   assert.ok(r.distance > 8000 && r.distance < 16000, `distance ${r.distance}`);
 });
 
-test('A → B automatique : arrivée choisie dans la zone, pas de drapeau de distance', async () => {
+test('A → B automatique : arrivée choisie dans la zone, distance dans la fourchette', async () => {
   const client = createBRouterClient({ fetchImpl: fakeFetch() });
   const zone = circle(10000);
-  const { routes } = await generateRoutes(client, { types: ['ab'], starts: starts3, zone, distMin: 8, distMax: 10, ascMax: 10, count: 3 });
-  assert.ok(routes.length >= 2);
+  const { routes } = await generateRoutes(client, { types: ['ab'], starts: starts3, zone, distMin: 7, distMax: 11, count: 3 });
+  assert.ok(routes.length >= 1);
   for (const r of routes) {
     assert.ok(distance(r.coords[0], r.coords.at(-1)) > 3000, 'départ ≠ arrivée');
     assert.ok(outsideFraction(zone, r.coords, 150) <= 0.02);
-    assert.ok(!r.flags.some((f) => /Plus (court|long)/.test(f)));
-    assert.ok(r.flags.some((f) => /D\+ au-dessus/.test(f)));
+    assert.ok(r.distance / 1000 >= 7 && r.distance / 1000 <= 11, `distance ${r.distance}`);
   }
+});
+
+test('critères stricts : un D+ hors fourchette ne sort jamais, même si c’est le seul résultat', async () => {
+  const client = createBRouterClient({ fetchImpl: fakeFetch() });
+  const zone = circle(10000);
+  const { routes, stats } = await generateRoutes(client, { types: ['ab'], starts: starts3, zone, distMin: 7, distMax: 11, ascMax: 10, count: 3 });
+  assert.equal(routes.length, 0);
+  assert.ok(stats.rejected.ascent > 0);
+  assert.match(explainEmpty(stats, []), /ne respecte tes critères|hors de la fourchette de D\+/);
+});
+
+test('outOfCriteria : distance, D+ et calme, sans tolérance', () => {
+  const v = (o) => ({ distance: 10000, ascent: 300, analysis: { calmShare: 0.7 }, ...o });
+  const c = { distMin: 8, distMax: 12, ascMin: 100, ascMax: 500, minCalm: 0.6 };
+  assert.equal(outOfCriteria(v({}), c), null);
+  assert.equal(outOfCriteria(v({ distance: 7990 }), c), 'distance');
+  assert.equal(outOfCriteria(v({ distance: 12010 }), c), 'distance');
+  assert.equal(outOfCriteria(v({ distance: 8000 }), c), null, 'bornes incluses');
+  assert.equal(outOfCriteria(v({ ascent: 99 }), c), 'ascent');
+  assert.equal(outOfCriteria(v({ ascent: 501 }), c), 'ascent');
+  assert.equal(outOfCriteria(v({ analysis: { calmShare: 0.59 } }), c), 'calm');
+  assert.equal(outOfCriteria(v({ analysis: null }), c), null, 'pas d’analyse : on ne peut pas juger');
+});
+
+test('critères stricts : aucun itinéraire renvoyé n’est hors critères (boucles et aller-retours)', async () => {
+  const client = createBRouterClient({ fetchImpl: fakeFetch() });
+  const zone = circle(10000);
+  const crit = { distMin: 9, distMax: 13, ascMin: 0, ascMax: 2000 };
+  const { routes } = await generateRoutes(client, { types: ['loop', 'out-back'], starts: starts3, zone, ...crit, count: 6, rng: seeded(5) });
+  assert.ok(routes.length >= 1);
+  for (const r of routes) assert.equal(outOfCriteria(r, crit), null, `${r.type} ${r.distance}`);
 });
 
 test('plusieurs types cochés simultanément : tous représentés, onRoute appelé au fil de l’eau', async () => {
@@ -255,7 +285,7 @@ test('têtard impossible à corriger : départ abandonné (null)', async () => {
   assert.equal(r, null);
 });
 
-import { steer, cleanRoute, explainEmpty } from '../js/router.js';
+import { steer, cleanRoute, explainEmpty, outOfCriteria } from '../js/router.js';
 import { rayExit } from '../js/geo.js';
 
 test('steer : un départ au bord de la zone est tourné vers l’intérieur', () => {
@@ -279,7 +309,7 @@ test('génération : tout échoue → bilan expliqué, jamais d’écran muet', 
   const zone = { kind: 'circle', center: start, radius: 8000 };
   const { routes, stats, errors } = await generateRoutes(client, { types: ['loop', 'out-back'], starts: [start, { lat: 45.01, lon: 6.01 }], zone, distMin: 10, distMax: 14, count: 4 });
   assert.equal(routes.length, 0);
-  assert.ok(stats.tried > 0 && stats.relaxed === true);
+  assert.ok(stats.tried > 0 && stats.retried === true);
   assert.match(explainEmpty(stats, errors), /essais/);
 });
 

@@ -45,7 +45,7 @@ import { drawWeatherChart } from './wxchart.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.7 · variantes et filtres';
+const APP_VERSION = 'v0.7.1 · critères stricts';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -596,6 +596,7 @@ async function generate({ append = false } = {}) {
         distMax: S.distMax,
         ascMin: S.ascMin,
         ascMax: S.ascMax,
+        minCalm: S.quiet / 100,
         level: S.level,
         count: want,
         existing: base.map((x) => x.coords),
@@ -605,10 +606,6 @@ async function generate({ append = false } = {}) {
           setGenBar(`${done} / ${total} itinéraires calculés…`, done / total);
         },
         onRoute: (v) => {
-          const a = v.analysis;
-          if (a && a.calmShare * 100 < S.quiet - 15) {
-            v.flags.push(`Chemins calmes : ${Math.round(a.calmShare * 100)} % (objectif ${S.quiet} %)`);
-          }
           variants.push(v);
           renderList();
           if (!append && variants.filter((x) => x.type !== 'custom').length === 1) select(v.id, { fit: true });
@@ -714,7 +711,7 @@ function cardHtml(v, expanded) {
     <i>${icon('i-up')}${v.ascent} m</i>
     <i>${icon('i-clock')}${formatDuration(v.duration)}</i>
     ${wxBadgeHtml(v)}
-    ${v.flags.length ? `<i class="warn">${icon('i-warn')}hors critères</i>` : ''}`;
+    `;
   let body = '';
   if (expanded) {
     const lat = v.start.lat.toFixed(6);
@@ -741,7 +738,6 @@ function cardHtml(v, expanded) {
           <a class="btn" href="${wazeUrl}" target="_blank" rel="noopener">${icon('i-nav')}Waze</a>
           <a class="btn" href="${mapsUrl}" target="_blank" rel="noopener">${icon('i-nav')}Maps</a>
         </div>
-        ${v.flags.map((f) => `<p class="note">${icon('i-warn')}<span>${esc(f)}</span></p>`).join('')}
         ${qualHtml(v)}
         ${poiHtml(v)}
         <div class="modes" role="group" aria-label="Couleur du tracé">${modesHtml(v)}</div>
@@ -1169,6 +1165,11 @@ function enrich(v) {
         v.duration = estimateDuration(v.distance, v.ascent, S.level);
         v.eleSource = r.source === 'IGN' ? 'IGN (RGE Alti)' : 'IGN + MNT';
         v.slope = slopeStats(v.coords);
+        // Les altitudes IGN, plus précises, peuvent sortir le D+ de la fourchette demandée : le parcours est alors retiré.
+        if (v.type !== 'custom' && (v.ascent < S.ascMin || v.ascent > S.ascMax)) {
+          dropVariant(v, `D+ IGN de ${v.ascent} m, hors de ta fourchette (${S.ascMin}–${S.ascMax} m)`);
+          return;
+        }
         if (v.id === selectedId) {
           renderList();
           if (v.wx && v.wx.data) applyWeather(v);
@@ -1181,6 +1182,22 @@ function enrich(v) {
   }
   loadWeather(v);
   loadPois(v);
+}
+
+/** Retire un itinéraire devenu hors critères (après coup) de la liste et de la carte. */
+function dropVariant(v, why) {
+  variants = variants.filter((x) => x.id !== v.id);
+  if (selectedId === v.id) {
+    selectedId = null;
+    mapApi.setSelectedEnds(null);
+    mapApi.setPois(null);
+    mapApi.setHover(null);
+    mapApi.setTrackColors(null);
+    mapApi.setHiker(null);
+  }
+  mapApi.setRoutes(shown(), selectedId, (pid) => select(pid, { scroll: true }));
+  renderList();
+  toast(`Itinéraire retiré : ${why}.`, { ms: 6000 });
 }
 
 function loadPois(v) {
