@@ -230,7 +230,7 @@ export function resample(pts, step = 20) {
   let nextAt = 0;
   for (let i = 0; i < pts.length; i++) {
     if (i === 0) {
-      out.push({ lat: pts[0].lat, lon: pts[0].lon, s: 0, ...(typeof pts[0].ele === 'number' ? { ele: pts[0].ele } : {}) });
+      out.push({ lat: pts[0].lat, lon: pts[0].lon, s: 0, w: pts[0].w, ...(typeof pts[0].ele === 'number' ? { ele: pts[0].ele } : {}) });
       nextAt = step;
       continue;
     }
@@ -243,6 +243,7 @@ export function resample(pts, step = 20) {
         lat: pts[i - 1].lat + (pts[i].lat - pts[i - 1].lat) * t,
         lon: pts[i - 1].lon + (pts[i].lon - pts[i - 1].lon) * t,
         s: nextAt,
+        w: pts[i].w, // tags du tronçon qui arrive au point suivant
       };
       if (typeof e1 === 'number' && typeof e2 === 'number') q.ele = e1 + (e2 - e1) * t;
       out.push(q);
@@ -313,7 +314,7 @@ export function removeSpurs(coords, { tol = 10, spacing = 8, confirm = 4 } = {})
   const thin = resample(coords, spacing);
   const lastC = coords[coords.length - 1];
   const tail = thin[thin.length - 1];
-  if (distance(tail, lastC) > 1) thin.push({ lat: lastC.lat, lon: lastC.lon, ...(typeof lastC.ele === 'number' ? { ele: lastC.ele } : {}) });
+  if (distance(tail, lastC) > 1) thin.push({ lat: lastC.lat, lon: lastC.lon, w: lastC.w, ...(typeof lastC.ele === 'number' ? { ele: lastC.ele } : {}) });
 
   const out = [];
   let removed = 0;

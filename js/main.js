@@ -5,7 +5,9 @@ import { createMap, ROUTE_COLORS, BASE_LAYERS } from './map.js';
 import { loadSettings, saveSettings } from './store.js';
 import {
   LEVELS,
+  cumulativeDistances,
   destination,
+  estimateDuration,
   formatDuration,
   formatKm,
   inZone,
@@ -25,10 +27,19 @@ import {
 import { findStartCandidates, gridCandidates, pickSpread } from './overpass.js';
 import { buildGpx, gpxFileName } from './gpx.js';
 import { drawProfile } from './profile.js';
+import { CALM_THRESHOLD, calmColor } from './analysis.js';
+import { buildProfileText, normalizeOptions, profileKey } from './brf.js';
+import { mudIndex, mudUrl, parseMudResponse } from './mud.js';
+import {
+  FRESH_MS, METRICS, bestStarts, buildAlerts, clusterPoints, computeWeather, explainWeatherError,
+  fmtClock, getForecast, metricColor, sampleRoute, summarize,
+} from './weather.js';
+import { refineWithIgn, slopeStats } from './alti.js';
+import { drawWeatherChart } from './wxchart.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.4.2 · recherche renforcée';
+const APP_VERSION = 'v0.5 · parcours calmes, revêtement et météo';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -145,6 +156,27 @@ function refreshMapOverlays({ fit = false } = {}) {
   mapApi.setZone(currentZone(), { fit });
 }
 
+const SURF_INFO = {
+  auto: 'L’appli regarde la pluie des 7 derniers jours : sol détrempé → goudron et chemins stabilisés, sol sec → sentiers de terre.',
+  hard: 'Routes goudronnées et chemins durs, toujours en petites routes calmes (évite la boue).',
+  soil: 'Chemins de terre et sentiers (évite le bitume).',
+  mixed: 'Mélange réglable : de 0 % (que de la terre) à 100 % (que du goudron).',
+};
+function fillDays() {
+  const sel = $('selDay');
+  if (sel.options.length === 7) {
+    sel.value = String(S.dayOffset);
+    return;
+  }
+  sel.innerHTML = '';
+  for (let d = 0; d < 7; d++) {
+    const dt = new Date(Date.now() + d * 86400000);
+    const label = d === 0 ? 'Aujourd’hui' : d === 1 ? 'Demain' : dt.toLocaleDateString('fr-FR', { weekday: 'short', day: 'numeric', month: 'short' });
+    sel.add(new Option(label, String(d)));
+  }
+  sel.value = String(S.dayOffset);
+}
+
 function refreshForm() {
   setSeg('segZone', S.zoneKind);
   setSeg('segLevel', S.level);
@@ -162,6 +194,16 @@ function refreshForm() {
   $('distMax').value = S.distMax;
   $('ascMin').value = S.ascMin;
   $('ascMax').value = S.ascMax;
+  $('quiet').value = S.quiet;
+  $('quietVal').textContent = `${S.quiet} %`;
+  setSeg('segSurface', S.surface);
+  $('mixBox').hidden = S.surface !== 'mixed';
+  $('mixHard').value = S.mixHard;
+  $('mixVal').textContent = `${S.mixHard} %`;
+  $('surfInfo').textContent = SURF_INFO[S.surface];
+  $('startTime').value = S.startTime;
+  $('chkBest').checked = !!S.bestHour;
+  fillDays();
 
   if (S.zoneKind === 'circle') {
     $('zoneInfo').innerHTML = S.center
@@ -202,6 +244,26 @@ bindSeg('segZone', (v) => {
 });
 bindSeg('segLevel', (v) => (S.level = v));
 bindSeg('segCount', (v) => (S.count = Number(v)));
+bindSeg('segSurface', (v) => (S.surface = v));
+$('quiet').addEventListener('input', () => {
+  S.quiet = Number($('quiet').value);
+  $('quietVal').textContent = `${S.quiet} %`;
+});
+$('quiet').addEventListener('change', persist);
+$('mixHard').addEventListener('input', () => {
+  S.mixHard = Number($('mixHard').value);
+  $('mixVal').textContent = `${S.mixHard} %`;
+});
+$('mixHard').addEventListener('change', persist);
+$('selDay').addEventListener('change', () => (S.dayOffset = Number($('selDay').value)));
+$('startTime').addEventListener('change', () => {
+  if ($('startTime').value) S.startTime = $('startTime').value;
+  persist();
+});
+$('chkBest').addEventListener('change', () => {
+  S.bestHour = $('chkBest').checked;
+  persist();
+});
 
 // Types : cases à cocher (au moins une)
 $('chipTypes').addEventListener('click', (e) => {
@@ -446,14 +508,9 @@ async function generate() {
   const zone = currentZone();
   const ctl = (abortCtl = new AbortController());
   const target = ((S.distMin + S.distMax) / 2) * 1000;
-  const profiles = S.profile
-    ? [S.profile, ...DEFAULT_PROFILES.filter((p) => p !== S.profile)]
-    : DEFAULT_PROFILES;
-  const client = createBRouterClient({
-    baseUrl: S.brouterUrl || DEFAULT_BROUTER_URL,
-    profiles,
-    signal: ctl.signal,
-  });
+  let client = null;
+  let customId = null;
+  let popts = null;
 
   // Vue résultats tout de suite : les variantes s'affichent au fur et à mesure.
   mapApi.clearRoutes();
@@ -466,6 +523,27 @@ async function generate() {
   setGenBar('Recherche des points de départ…', 0.04);
 
   try {
+    // 0. Sol (météo des 7 derniers jours) et profil de routage « rando calme »
+    setGenBar('Analyse du sol et préparation du profil…', 0.03);
+    const surf = await resolveSurface(zone, ctl.signal);
+    showMud(surf);
+    popts = { quiet: S.quiet, hard: surf.hard, wet: surf.wet, level: S.level };
+    try {
+      customId = await ensureProfile(popts, ctl.signal);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      toast('Profil « rando calme » indisponible : profil standard utilisé.', { ms: 5000 });
+    }
+    const std = S.profile && DEFAULT_PROFILES.includes(S.profile)
+      ? [S.profile, ...DEFAULT_PROFILES.filter((p) => p !== S.profile)]
+      : DEFAULT_PROFILES;
+    client = createBRouterClient({
+      baseUrl: S.brouterUrl || DEFAULT_BROUTER_URL,
+      profiles: customId ? [customId, ...std] : std,
+      signal: ctl.signal,
+    });
+    setGenBar('Recherche des points de départ…', 0.05);
+
     // 1. Points de départ
     let starts;
     let source = 'imposé';
@@ -497,6 +575,10 @@ async function generate() {
           setGenBar(`${done} / ${total} itinéraires calculés…`, done / total);
         },
         onRoute: (v) => {
+          const a = v.analysis;
+          if (a && a.calmShare * 100 < S.quiet - 15) {
+            v.flags.push(`Chemins calmes : ${Math.round(a.calmShare * 100)} % (objectif ${S.quiet} %)`);
+          }
           variants.push(v);
           renderList();
           if (variants.length === 1) select(v.id, { fit: true });
@@ -510,7 +592,11 @@ async function generate() {
       toast('Aucun parcours depuis les parkings : essai avec d’autres points de la zone.', { ms: 4000 });
       ({ routes, errors, stats } = await run(pickSpread(gridCandidates(zone, 24), 8)));
     }
-    S.profile = client.profile;
+    if (customId && client.profile !== customId) {
+      dropProfile(popts); // le serveur a oublié le profil : il sera renvoyé à la prochaine recherche
+      toast('Profil « rando calme » perdu côté serveur : profil standard utilisé.', { ms: 5000 });
+    }
+    if (DEFAULT_PROFILES.includes(client.profile)) S.profile = client.profile;
     persist();
     if (!routes.length) {
       showView('form');
@@ -558,6 +644,7 @@ $('btnBack').addEventListener('click', () => {
   clearProfileCursor();
   variants = [];
   selectedId = null;
+  $('mudBanner').hidden = true;
   showView('form');
 });
 
@@ -601,8 +688,14 @@ function cardHtml(v, expanded) {
           <a class="btn" href="${mapsUrl}" target="_blank" rel="noopener">${icon('i-nav')}Maps</a>
         </div>
         ${v.flags.map((f) => `<p class="note">${icon('i-warn')}<span>${esc(f)}</span></p>`).join('')}
-        <p class="profile-title">Profil altimétrique</p>
+        ${qualHtml(v)}
+        <div class="modes" role="group" aria-label="Couleur du tracé">${modesHtml(v)}</div>
+        <p class="small" data-legend></p>
+        <div class="wx" data-wx></div>
+        <p class="profile-title">Profil altimétrique · ${v.eleSource || 'altitudes BRouter'}</p>
         <canvas class="profile"></canvas>
+        ${slopeLine(v)}
+        <canvas class="wxchart" hidden></canvas>
         <div class="rc-actions">
           <button class="btn" type="button" data-act="dl">${icon('i-download')}Télécharger</button>
           <button class="btn primary" type="button" data-act="share">${icon('i-share')}Partager</button>
@@ -637,6 +730,10 @@ function renderList() {
     li.innerHTML = cardHtml(v, expanded);
     li.querySelector('.rc-head').addEventListener('click', () => toggle(v.id));
     if (expanded) {
+      li.querySelector('.modes').addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-mode]');
+        if (b && !b.disabled) setColorMode(b.dataset.mode);
+      });
       li.querySelector('[data-act="dl"]').addEventListener('click', () => downloadGpx(v));
       li.querySelector('[data-act="share"]').addEventListener('click', () => shareGpx(v));
     }
@@ -650,6 +747,7 @@ function renderList() {
         color: colorOf(sel),
         onHover: (i) => mapApi.setHover(i == null ? null : sel.coords[i]),
       });
+      afterRender(sel);
     });
   }
 }
@@ -661,6 +759,8 @@ function toggle(id) {
     mapApi.setRoutes(variants, null, (pid) => select(pid, { scroll: true }));
     mapApi.setSelectedEnds(null);
     mapApi.setHover(null);
+    mapApi.setTrackColors(null);
+    mapApi.setHiker(null);
     renderList();
     mapApi.fitRoutes(variants);
   } else {
@@ -672,11 +772,13 @@ function select(id, { fit = false, fitOne = false, scroll = false } = {}) {
   const v = variants.find((x) => x.id === id);
   if (!v) return;
   selectedId = id;
+  mapApi.setHiker(null);
   mapApi.setRoutes(variants, id, (pid) => select(pid, { scroll: true }));
   mapApi.setSelectedEnds(v);
   if (fit) mapApi.fitRoutes(variants);
   if (fitOne) mapApi.fitRoutes([v]);
   renderList();
+  enrich(v);
   if (scroll) {
     const li = $('routeList').querySelector(`li[data-id="${id}"]`);
     // Après la mise en page : on amène la carte dépliée en haut de la feuille.
@@ -754,6 +856,370 @@ async function shareGpx(v) {
   downloadGpx(v);
   toast('Partage direct indisponible : le fichier a été téléchargé.');
 }
+
+// ------------------------------------------------- Sol, profil « rando calme »
+let mudState = null; // dernier indice de boue calculé
+
+async function loadMud(center, signal) {
+  const key = `rando-calme:mud:${center.lat.toFixed(1)},${center.lon.toFixed(1)}`;
+  let cached = null;
+  try {
+    cached = JSON.parse(localStorage.getItem(key) || 'null');
+  } catch { /* cache illisible */ }
+  if (cached && Date.now() - cached.t < 3600000) return { ...cached.m, at: cached.t };
+  try {
+    const res = await fetch(mudUrl(center.lat, center.lon), { signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const m = mudIndex(parseMudResponse(await res.json()));
+    try {
+      localStorage.setItem(key, JSON.stringify({ t: Date.now(), m }));
+    } catch { /* quota */ }
+    return { ...m, at: Date.now() };
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
+    return cached ? { ...cached.m, at: cached.t, old: true } : null;
+  }
+}
+
+/** Revêtement voulu : { hard: 0–100 | null, wet, mud } selon le mode (Auto = d'après la météo passée). */
+async function resolveSurface(zone, signal) {
+  const mud = await loadMud(zoneCenter(zone), signal);
+  mudState = mud;
+  const wet = !!(mud && mud.wet);
+  if (S.surface === 'hard') return { hard: 100, wet, mud };
+  if (S.surface === 'soil') return { hard: 0, wet, mud };
+  if (S.surface === 'mixed') return { hard: S.mixHard, wet, mud };
+  if (!mud) return { hard: null, wet: false, mud: null, note: 'Météo du sol indisponible : revêtement non favorisé.' };
+  return { hard: mud.hardShare, wet, mud };
+}
+
+const SURF_NAMES = { auto: 'Auto', hard: 'Goudron', soil: 'Terre', mixed: `Mixte ${S.mixHard} % de goudron` };
+function showMud(surf) {
+  const el = $('mudBanner');
+  const m = surf.mud;
+  if (!m) {
+    el.hidden = !surf.note;
+    el.className = 'mud';
+    el.textContent = surf.note || '';
+    return;
+  }
+  el.hidden = false;
+  el.className = 'mud' + (m.wet ? ' wet' : '');
+  const forced = S.surface === 'auto' ? '' : ` · mode forcé : ${S.surface === 'mixed' ? `Mixte ${S.mixHard} % de goudron` : SURF_NAMES[S.surface]}`;
+  el.innerHTML = `<b>Indice de boue ${m.index}/100</b> — ${esc(m.reason)}${forced}${m.old ? ' <i>(ancienne mesure, hors ligne)</i>' : ''}`;
+}
+
+const profStore = () => {
+  try {
+    return JSON.parse(localStorage.getItem('rando-calme:profs') || '{}');
+  } catch {
+    return {};
+  }
+};
+const profKey = (o) => `${S.brouterUrl || DEFAULT_BROUTER_URL}|${profileKey(o)}`;
+/** Envoie (une fois par réglage) le profil « rando calme » au serveur BRouter ; renvoie son identifiant. */
+async function ensureProfile(opts, signal) {
+  const key = profKey(opts);
+  const store = profStore();
+  const hit = store[key];
+  if (hit && Date.now() - hit.t < 6 * 3600000) return hit.id;
+  const base = S.brouterUrl || DEFAULT_BROUTER_URL;
+  // Serveur public parfois très lent : au-delà de 25 s on renonce au profil personnalisé.
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 25000);
+  const onAbort = () => ctl.abort();
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  let res;
+  try {
+    res = await fetch(`${base}/profile`, {
+      method: 'POST',
+      body: buildProfileText(normalizeOptions(opts)),
+      headers: { 'Content-Type': 'text/plain' },
+      signal: ctl.signal,
+    });
+  } catch (e) {
+    if (signal && signal.aborted) throw e; // arrêt demandé par l'utilisateur
+    throw new Error('profil : serveur trop lent ou injoignable');
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok || !j.profileid) throw new Error(j.error || `profil refusé (${res.status})`);
+  store[key] = { id: j.profileid, t: Date.now() };
+  try {
+    localStorage.setItem('rando-calme:profs', JSON.stringify(store));
+  } catch { /* quota */ }
+  return j.profileid;
+}
+function dropProfile(opts) {
+  const store = profStore();
+  delete store[profKey(opts)];
+  try {
+    localStorage.setItem('rando-calme:profs', JSON.stringify(store));
+  } catch { /* quota */ }
+}
+
+// ------------------------------------------------- Fiche : revêtement, calme, pente
+const pct = (x) => `${Math.round(x * 100)} %`;
+const SURF_COLORS = { hard: '#64748b', stable: '#c9a14a', soil: '#8b5e34', other: '#cbd5e1' };
+
+function qualHtml(v) {
+  const a = v.analysis;
+  if (!a) return '';
+  const s = a.surf;
+  const mudAlert =
+    mudState && mudState.index >= 60 && s.soil + s.stable * 0.5 >= 0.1
+      ? `<p class="note">${icon('i-warn')}<span>Sol détrempé (indice ${mudState.index}/100) et ${pct(s.soil + s.stable)} du tracé en chemin de terre ou de gravier : passages glissants, prévois des chaussures adaptées.</span></p>`
+      : '';
+  return `
+    <div class="qual">
+      <div class="row2">
+        <div class="pill"><b style="color:${calmColor(a.calm)}">${a.calm}</b><span>Calme / 100</span></div>
+        <div class="pill"><b>${pct(a.calmShare)}</b><span>Chemins calmes</span></div>
+        <div class="pill"><b>${pct(a.pathShare)}</b><span>Sentier</span></div>
+        <div class="pill"><b>${pct(a.bitumeShare)}</b><span>Bitume</span></div>
+      </div>
+      <div class="surfbar" role="img" aria-label="Répartition du revêtement">
+        ${['hard', 'stable', 'soil', 'other'].map((k) => `<i class="c-${k}" style="width:${(s[k] * 100).toFixed(1)}%"></i>`).join('')}
+      </div>
+      <div class="legend">
+        <span class="c-hard">Dur ${pct(s.hard)}</span><span class="c-stable">Stabilisé ${pct(s.stable)}</span>
+        <span class="c-soil">Terre ${pct(s.soil)}</span>${s.other >= 0.005 ? `<span class="c-other">Autre ${pct(s.other)}</span>` : ''}
+      </div>
+      ${a.estimated >= 0.05 ? `<p class="small">Revêtement estimé d’après le type de voie sur ${pct(a.estimated)} du tracé (tag « surface » absent dans OpenStreetMap).</p>` : ''}
+      ${mudAlert}
+    </div>`;
+}
+
+function slopeLine(v) {
+  if (!v.slope) v.slope = slopeStats(v.coords);
+  const k = v.slope;
+  if (!k.maxSlope) return '';
+  return `<p class="small">Pente max ${k.maxSlope} %${k.steepKm >= 0.05 ? ` · ${String(Math.round(k.steepKm * 10) / 10).replace('.', ',')} km de tronçons raides (≥ 15 %, en orange / rouge sur le profil)` : ''}</p>`;
+}
+
+const MODES = [
+  ['route', 'Parcours'], ['calm', 'Calme'], ['surface', 'Revêtement'],
+  ['rain', 'Pluie'], ['wind', 'Vent'], ['temp', 'Température'], ['risk', 'Risque'],
+];
+let colorMode = 'route';
+function modesHtml(v) {
+  return MODES.map(([k, label]) => {
+    const needsWx = ['rain', 'wind', 'temp', 'risk'].includes(k);
+    const off = (needsWx && !(v.wx && v.wx.ws)) || ((k === 'calm' || k === 'surface') && !v.analysis);
+    return `<button type="button" data-mode="${k}" aria-pressed="${colorMode === k}"${off ? ' disabled' : ''}>${label}</button>`;
+  }).join('');
+}
+function setColorMode(m) {
+  colorMode = m;
+  document.querySelectorAll('.modes button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === m)));
+  const v = variants.find((x) => x.id === selectedId);
+  if (v) applyColorMode(v);
+}
+const LEGENDS = {
+  calm: 'Vert = très calme · rouge = fréquenté (routes passantes, GR très fréquentés).',
+  surface: 'Gris = dur · jaune = stabilisé · brun = terre.',
+  rain: 'Pluie prévue à l’heure de passage : vert = sec, rouge = 5 mm/h ou plus.',
+  wind: 'Rafales à l’heure de passage : vert = calme, rouge = 90 km/h ou plus.',
+  temp: 'Température ressentie à l’heure de passage : bleu = froid, rouge = chaud.',
+  risk: 'Risque global (pluie, vent, orage, froid, chaleur) : vert = faible, rouge = élevé.',
+};
+function colorSegments(v, mode) {
+  const cum = cumulativeDistances(v.coords);
+  let colorAt = null;
+  if (mode === 'calm' && v.analysis) colorAt = (i) => calmColor(v.analysis.calmByPoint[i]);
+  else if (mode === 'surface' && v.analysis) colorAt = (i) => SURF_COLORS[v.analysis.clsByPoint[i]];
+  else if (METRICS[mode] && v.wx && v.wx.ws) {
+    const ws = v.wx.ws;
+    colorAt = (i) => metricColor(mode, ws[Math.min(ws.length - 1, Math.round(cum[i] / 500))]);
+  }
+  if (!colorAt) return null;
+  const segs = [];
+  let cur = null;
+  for (let i = 1; i < v.coords.length; i++) {
+    const color = colorAt(i);
+    if (!cur || cur.color !== color) {
+      cur = { color, pts: [[v.coords[i - 1].lat, v.coords[i - 1].lon]] };
+      segs.push(cur);
+    }
+    cur.pts.push([v.coords[i].lat, v.coords[i].lon]);
+  }
+  return segs;
+}
+function applyColorMode(v) {
+  const segs = colorMode === 'route' ? null : colorSegments(v, colorMode);
+  mapApi.setTrackColors(segs);
+  const lg = document.querySelector('li[aria-expanded="true"] [data-legend]');
+  if (lg) lg.textContent = segs ? LEGENDS[colorMode] || '' : '';
+}
+
+// ------------------------------------------------- Altitudes IGN et météo (au dépliage d'une fiche)
+function afterRender(v) {
+  if (v.id !== selectedId) return;
+  applyColorMode(v);
+  renderWxBox(v);
+}
+
+function enrich(v) {
+  if (!v._ignTried) {
+    v._ignTried = true;
+    refineWithIgn(v.coords)
+      .then((r) => {
+        v.coords = r.coords;
+        v.ascent = r.ascent;
+        v.descent = r.descent;
+        v.duration = estimateDuration(v.distance, v.ascent, S.level);
+        v.eleSource = r.source === 'IGN' ? 'IGN (RGE Alti)' : 'IGN + MNT';
+        v.slope = slopeStats(v.coords);
+        if (v.id === selectedId) {
+          renderList();
+          if (v.wx && v.wx.data) applyWeather(v);
+        }
+      })
+      .catch(() => {
+        v.eleSource = 'altitudes BRouter (MNT)';
+        if (v.id === selectedId) renderList();
+      });
+  }
+  loadWeather(v);
+}
+
+const dayStartMs = (dayOffset, offsetSec) => {
+  const n = new Date(Date.now() + offsetSec * 1000);
+  return Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() + dayOffset) - offsetSec * 1000;
+};
+
+async function loadWeather(v, { force = false } = {}) {
+  if (v.wxLoading) return;
+  if (!v.wxPoints) {
+    v.wxPoints = sampleRoute(v.coords, S.level, 500);
+    v.wxClusters = clusterPoints(v.wxPoints, 10);
+  }
+  const fresh = v.wx && v.wx.data && Date.now() - v.wx.fetchedAt < FRESH_MS && v.wx.dayOffset === S.dayOffset;
+  if (fresh && !force) {
+    if (!v.wx.ws) applyWeather(v);
+    return renderWxBox(v);
+  }
+  v.wxLoading = true;
+  v.wxError = null;
+  renderWxBox(v);
+  try {
+    if (S.dayOffset > 6) throw Object.assign(new Error('trop loin'), { name: 'WeatherError', code: 'empty' });
+    const res = await getForecast(v.wxClusters, { days: S.dayOffset + 2, force });
+    const keep = v.wx && v.wx.dayOffset === S.dayOffset ? v.wx.startMs : undefined;
+    v.wx = { data: res.data, fetchedAt: res.fetchedAt, offline: res.offline, dayOffset: S.dayOffset, startMs: keep };
+    applyWeather(v);
+  } catch (e) {
+    v.wxError = explainWeatherError(e);
+  }
+  v.wxLoading = false;
+  if (v.id === selectedId) {
+    // Les boutons de couleur météo deviennent disponibles : on réaffiche la fiche.
+    renderList();
+  }
+}
+
+/** Calcule la météo à l'heure de passage ; ne refait aucune requête. */
+function applyWeather(v) {
+  const wx = v.wx;
+  const pts = v.wxPoints;
+  const off = wx.data[0].offset;
+  const dayMs = dayStartMs(wx.dayOffset, off);
+  const sun = { sunrise: wx.data[0].sunrise[wx.dayOffset] ?? null, sunset: wx.data[0].sunset[wx.dayOffset] ?? null };
+  const [h, m] = (S.startTime || '09:00').split(':').map(Number);
+  const durS = pts[pts.length - 1].t;
+  wx.best = bestStarts(pts, wx.data, v.wxClusters, {
+    fromMs: sun.sunrise ?? dayMs + 6 * 3600000,
+    toMs: (sun.sunset ?? dayMs + 20 * 3600000) - durS * 1000,
+    durationS: durS,
+    sunsetMs: sun.sunset,
+  });
+  if (wx.startMs === undefined) {
+    wx.startMs = S.bestHour && wx.best.length ? wx.best[0].startMs : dayMs + (h * 60 + m) * 60000;
+    wx.auto = !!(S.bestHour && wx.best.length);
+  }
+  wx.ws = computeWeather(pts, wx.data, v.wxClusters, wx.startMs);
+  wx.off = off;
+  wx.sun = sun;
+  wx.summary = summarize(wx.ws, off);
+  wx.alerts = buildAlerts(wx.ws, { sun, offsetSec: off, ageMs: Date.now() - wx.fetchedAt, dayOffset: wx.dayOffset, offline: wx.offline });
+}
+
+const COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
+const fmt1 = (x) => String(Math.round(x * 10) / 10).replace('.', ',');
+
+function nowText(v, t) {
+  const wx = v.wx;
+  const pts = v.wxPoints;
+  let i = pts.findIndex((p) => p.t >= t);
+  if (i < 0) i = pts.length - 1;
+  const a = pts[Math.max(0, i - 1)];
+  const b = pts[i];
+  const f = b.t > a.t ? Math.min(1, Math.max(0, (t - a.t) / (b.t - a.t))) : 0;
+  const pos = { lat: a.lat + (b.lat - a.lat) * f, lon: a.lon + (b.lon - a.lon) * f };
+  const w = wx.ws[f < 0.5 ? a.i : b.i];
+  const dir = w.dir != null ? ` ${COMPASS[Math.round(w.dir / 45) % 8]}` : '';
+  const txt =
+    `<b>${fmtClock(wx.startMs + t * 1000, wx.off)}</b> · km ${fmt1(a.km + (b.km - a.km) * f)} · ${Math.round(w.temp)} °C (ressenti ${Math.round(w.feels ?? w.temp)})` +
+    ` · pluie ${fmt1(w.rain ?? 0)} mm/h · vent ${Math.round(w.wind ?? 0)} km/h${dir}, rafales ${Math.round(w.gust ?? 0)}` +
+    ` · nuages ${Math.round(w.cloud ?? 0)} %${w.vis != null && w.vis < 5000 ? ` · visibilité ${fmt1(w.vis / 1000)} km` : ''}`;
+  return { pos, txt };
+}
+
+function renderWxBox(v) {
+  const li = $('routeList').querySelector(`li[data-id="${v.id}"]`);
+  const box = li && li.querySelector('[data-wx]');
+  if (!box) return;
+  const chart = li.querySelector('.wxchart');
+  chart.hidden = true;
+  if (v.wxLoading) {
+    box.innerHTML = '<p class="small">Chargement de la météo…</p>';
+    return;
+  }
+  if (v.wxError || !(v.wx && v.wx.ws)) {
+    box.innerHTML = `<p class="note">${icon('i-warn')}<span>${esc(v.wxError || 'Météo indisponible.')}</span></p><button class="btn" type="button" data-wxretry>${icon('i-refresh')}Réessayer</button>`;
+    box.querySelector('[data-wxretry]').addEventListener('click', () => loadWeather(v, { force: true }));
+    return;
+  }
+  const wx = v.wx;
+  const dry = /^Temps sec/.test(wx.summary);
+  const sun = wx.sun && wx.sun.sunset
+    ? `Coucher du soleil <b>${fmtClock(wx.sun.sunset, wx.off)}</b> · arrivée estimée <b>${fmtClock(wx.startMs + v.wxPoints[v.wxPoints.length - 1].t * 1000, wx.off)}</b> (départ ${fmtClock(wx.startMs, wx.off)})`
+    : `Départ ${fmtClock(wx.startMs, wx.off)}`;
+  const upd = new Date(wx.fetchedAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  const best = (wx.best || []).map((b) => `<button type="button" data-start="${b.startMs}" aria-pressed="${b.startMs === wx.startMs}">${fmtClock(b.startMs, wx.off)}<small>pluie ${fmt1(b.rainMax)} mm/h · rafales ${Math.round(b.gustMax)}</small></button>`).join('');
+  const durMin = Math.ceil(v.wxPoints[v.wxPoints.length - 1].t / 300) * 5;
+  box.innerHTML = `
+    <p class="wx-sum${dry ? ' dry' : ''}">${esc(wx.summary)}</p>
+    <p class="wx-sun">${sun}</p>
+    ${wx.alerts.map((a) => `<p class="alert ${a.level}">${icon(a.level === 'info' ? 'i-clock' : 'i-warn')}<span>${esc(a.text)}</span></p>`).join('')}
+    ${best ? `<div class="best"><p>${wx.auto ? 'Meilleure heure retenue' : 'Meilleures heures de départ'} (moins de pluie et de vent)</p><div class="row">${best}</div></div>` : ''}
+    <div class="slide"><input type="range" min="0" max="${durMin}" step="5" value="0" aria-label="Heure sur le parcours"><p class="now">Fais glisser pour suivre le randonneur sur le tracé.</p></div>
+    <div class="wxline"><span>${wx.offline ? 'Hors ligne · ' : ''}Mis à jour à ${upd} · ${esc(wxModelName())}</span><button type="button" data-wxrefresh>Actualiser</button></div>`;
+  box.querySelector('[data-wxrefresh]').addEventListener('click', () => loadWeather(v, { force: true }));
+  box.querySelectorAll('.best button').forEach((b) =>
+    b.addEventListener('click', () => {
+      wx.startMs = Number(b.dataset.start);
+      wx.auto = false;
+      applyWeather(v);
+      renderWxBox(v);
+      applyColorMode(v);
+    })
+  );
+  const range = box.querySelector('.slide input');
+  const now = box.querySelector('.now');
+  range.addEventListener('input', () => {
+    const r = nowText(v, Number(range.value) * 60);
+    now.innerHTML = r.txt;
+    mapApi.setHiker(r.pos, '');
+  });
+  range.addEventListener('change', () => {});
+  chart.hidden = false;
+  const total = v.wx.ws[v.wx.ws.length - 1].km * 1000;
+  requestAnimationFrame(() => drawWeatherChart(chart, wx.ws, total, { onHover: (p) => mapApi.setHover(p) }));
+}
+const wxModelName = () => 'Météo-France (AROME / ARPEGE) via Open-Meteo';
 
 // ---------------------------------------------------------------------- Réglages
 $('btnSettings').addEventListener('click', () => {

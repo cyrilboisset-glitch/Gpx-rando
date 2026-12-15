@@ -10,8 +10,8 @@ android {
         applicationId 'fr.randocalme.app'
         minSdk 29          // Android 10+ (le Xiaomi 14T est en Android 14)
         targetSdk 34
-        versionCode 6
-        versionName '0.4.2-recherche'
+        versionCode 7
+        versionName '0.5-parcours-meteo'
     }
 
     // Clé de signature de développement (publique, volontairement dans le dépôt) :

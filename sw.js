@@ -1,6 +1,6 @@
 // Service worker : met l'application en cache pour un lancement instantané et hors ligne.
 // Les tuiles de carte et les appels de routage / météo ne sont jamais interceptés.
-const CACHE = 'rando-calme-v6';
+const CACHE = 'rando-calme-v7';
 const SHELL = [
   './',
   'index.html',
@@ -14,6 +14,13 @@ const SHELL = [
   'js/overpass.js',
   'js/profile.js',
   'js/store.js',
+  'js/analysis.js',
+  'js/brf.js',
+  'js/brf-template.js',
+  'js/mud.js',
+  'js/weather.js',
+  'js/alti.js',
+  'js/wxchart.js',
   'vendor/leaflet/leaflet.js',
   'vendor/leaflet/leaflet.css',
   'icons/icon.svg',

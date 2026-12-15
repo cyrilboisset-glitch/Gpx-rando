@@ -84,6 +84,27 @@ export function drawProfile(canvas, coords, { color = '#2e7d32', onHover } = {})
   ctx.lineJoin = 'round';
   ctx.stroke();
 
+  // Tronçons raides (≥ 15 % orange, ≥ 25 % rouge), pente lissée sur ~100 m.
+  const slopeAt = (i) => {
+    let a = i;
+    let b = i;
+    while (a > 0 && cum[i] - cum[a] < 50) a--;
+    while (b < pts.length - 1 && cum[b] - cum[i] < 50) b++;
+    const d = cum[b] - cum[a];
+    return d > 20 ? (((coords[b].ele ?? 0) - (coords[a].ele ?? 0)) / d) * 100 : 0;
+  };
+  ctx.lineWidth = 3.5;
+  ctx.lineCap = 'round';
+  for (let i = 1; i < pts.length; i++) {
+    const sl = Math.abs(slopeAt(i));
+    if (sl < 15) continue;
+    ctx.strokeStyle = sl >= 25 ? '#b91c1c' : '#ea580c';
+    ctx.beginPath();
+    ctx.moveTo(pts[i - 1][0], pts[i - 1][1]);
+    ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.stroke();
+  }
+
   // Curseur
   const base = ctx.getImageData(0, 0, canvas.width, canvas.height);
   function showAt(clientX) {

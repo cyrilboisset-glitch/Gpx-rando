@@ -13,6 +13,7 @@ import {
   removeSpurs,
   rayExit,
 } from './geo.js';
+import { analyzeRoute, attachWays } from './analysis.js';
 
 export const DEFAULT_BROUTER_URL = 'https://brouter.de/brouter';
 
@@ -130,6 +131,9 @@ export function createBRouterClient({
       lat: c[1],
       ele: c.length > 2 ? Number(c[2]) : undefined,
     }));
+    // Tags OSM par tronçon (revêtement, type de voie, itinéraires balisés) pour l'analyse.
+    const rows = feat.properties && feat.properties.messages;
+    if (Array.isArray(rows) && rows.length > 1) attachWays(coords, rows.slice(1));
     return coords;
   }
 
@@ -421,6 +425,7 @@ export async function generateRoutes(client, opts) {
       duration: estimateDuration(r.distance, r.ascent, level),
       waypoints: r.waypoints || [],
       flags: [],
+      analysis: analyzeRoute(r.coords),
       ...extra,
     };
     const km = v.distance / 1000;

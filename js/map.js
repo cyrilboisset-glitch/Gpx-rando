@@ -78,6 +78,8 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
   let centerMarker = null;
   let cornerMarker = null;
   let hoverMarker = null;
+  let colorLayer = null;
+  let hikerMarker = null;
   let meMarker = null;
   let meCircle = null;
   let routeLines = []; // {id, line, casing}
@@ -233,6 +235,8 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
       if (pts.length) map.fitBounds(L.latLngBounds(pts), fitOpts());
     },
     clearRoutes() {
+      api.setTrackColors(null);
+      api.setHiker(null);
       routeLayer.clearLayers();
       selLayer.clearLayers();
       routeLines = [];
@@ -240,6 +244,29 @@ export function createMap(el, { layer = 'topo', view = null } = {}) {
     },
 
     /** Petit point mobile (survol du profil altimétrique). */
+    /** Tracé coloré (calme, revêtement, météo) par-dessus l'itinéraire sélectionné. [{pts:[[lat,lon]…], color}] */
+    setTrackColors(segs) {
+      if (colorLayer) {
+        map.removeLayer(colorLayer);
+        colorLayer = null;
+      }
+      if (!segs || !segs.length) return;
+      colorLayer = L.layerGroup(
+        segs.map((s) => L.polyline(s.pts, { color: s.color, weight: 7, opacity: 0.95, lineCap: 'butt', interactive: false }))
+      ).addTo(map);
+    },
+    /** Position du randonneur à l'heure choisie (curseur d'heure). */
+    setHiker(p, label) {
+      if (hikerMarker) {
+        markerLayer.removeLayer(hikerMarker);
+        hikerMarker = null;
+      }
+      if (!p) return;
+      hikerMarker = L.marker([p.lat, p.lon], {
+        interactive: false,
+        icon: L.divIcon({ className: 'hiker', html: `<span>${label || ''}</span>`, iconSize: [34, 34], iconAnchor: [17, 17] }),
+      }).addTo(markerLayer);
+    },
     setHover(p) {
       if (hoverMarker) {
         markerLayer.removeLayer(hoverMarker);

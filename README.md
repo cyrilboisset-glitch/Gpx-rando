@@ -8,8 +8,8 @@ Sans serveur payant : tout tourne dans le navigateur, le routage utilise BRouter
 | Étape | Contenu | État |
 |---|---|---|
 | 1 | Carte, zone (cercle / rectangle), recherche **automatique** des départs et des itinéraires (boucle, aller-retour, A → B, cochables ensemble), profil altimétrique, export / partage GPX | **fait** |
-| 2 | Profil BRouter « rando calme », score de tranquillité, revêtement (dur / stabilisé / terre) | à faire |
-| 3 | Météo le long du tracé, indice de boue, meilleure heure de départ | à faire |
+| 2 | Profil BRouter « rando calme » (envoyé au serveur), curseur de tranquillité, revêtement Auto / Goudron / Terre / Mixte, répartition dur / stabilisé / terre, score de calme, tracé coloré, altitudes IGN, pentes raides | **fait** |
+| 3 | Météo à l'heure de passage tous les 500 m (Open-Meteo, Météo-France), indice de boue, mode Auto, alertes, meilleure heure de départ, curseur d'heure, graphique, cache hors ligne | **fait** |
 | 1+ | Se rendre au départ en voiture : boutons Waze et Google Maps sur chaque itinéraire | **fait** |
 | 4 | 10–20 variantes, dédoublonnage, filtres et tri, finitions | à faire |
 
@@ -41,6 +41,21 @@ versions de l'APK portent la même signature et s'installent par-dessus la préc
 npm test          # tests unitaires (géométrie, GPX, générateurs d'itinéraires)
 npm start         # http://localhost:8080
 ```
+
+## Comment ça marche (étapes 2 et 3)
+
+- **Profil « rando calme »** : `js/brf.js` dérive du profil de randonnée de référence de BRouter (`js/brf-template.js`)
+  un profil réglé selon la tranquillité, le revêtement, le sol détrempé et le niveau. L'appli l'envoie au serveur
+  BRouter (`POST /brouter/profile`) une fois par réglage ; si le serveur le refuse ou l'oublie, elle bascule
+  sur un profil standard.
+- **Revêtement et calme** : BRouter renvoie les tags OSM de chaque tronçon (`surface`, `tracktype`, `highway`, itinéraires
+  balisés). `js/analysis.js` en tire la répartition dur / stabilisé / terre (avec la part « estimée » quand le tag
+  `surface` manque) et un score de calme par tronçon.
+- **Indice de boue** (`js/mud.js`) : pluie des 7 derniers jours pondérée par l'ancienneté, séchage (soleil, vent,
+  température, humidité), humidité du sol, gel / dégel. En mode Auto il règle le revêtement.
+- **Météo** (`js/weather.js`) : un point tous les 500 m, heure de passage selon le niveau, prévision à l'altitude du point,
+  requêtes groupées par zones. Le résumé, les alertes et la meilleure heure sont calculés sans nouvelle requête.
+- **Altitudes** (`js/alti.js`) : API altimétrique IGN, avec repli sur le MNT de BRouter.
 
 ## Structure
 

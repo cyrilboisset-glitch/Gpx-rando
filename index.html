@@ -137,6 +137,40 @@
           </div>
         </section>
 
+        <section class="block">
+          <h2><i>4</i>Parcours</h2>
+          <label class="slider">
+            <span>Tranquillité minimale <b id="quietVal">60 %</b></span>
+            <input id="quiet" type="range" min="0" max="100" step="10" value="60">
+          </label>
+          <p class="tip">Part minimale de chemins calmes visée. Plus c’est haut, plus l’appli évite routes passantes et GR très fréquentés.</p>
+          <p class="lbl">Revêtement</p>
+          <div class="seg" id="segSurface" role="radiogroup" aria-label="Revêtement">
+            <button type="button" role="radio" data-value="auto">Auto</button>
+            <button type="button" role="radio" data-value="hard">Goudron</button>
+            <button type="button" role="radio" data-value="soil">Terre</button>
+            <button type="button" role="radio" data-value="mixed">Mixte</button>
+          </div>
+          <label class="slider" id="mixBox" hidden>
+            <span>Part de goudron <b id="mixVal">50 %</b></span>
+            <input id="mixHard" type="range" min="0" max="100" step="25" value="50">
+          </label>
+          <p id="surfInfo" class="info"></p>
+        </section>
+
+        <section class="block">
+          <h2><i>5</i>Quand ?</h2>
+          <div class="pair">
+            <label>Jour
+              <select id="selDay"></select>
+            </label>
+            <label>Heure de départ
+              <input id="startTime" type="time" step="900">
+            </label>
+          </div>
+          <label class="check"><input id="chkBest" type="checkbox"><span>Trouver la meilleure heure de départ (météo)</span></label>
+        </section>
+
         <details class="opt" id="optStart">
           <summary>Départ imposé <span>facultatif</span><svg class="ic"><use href="#i-chevron"/></svg></summary>
           <p class="info">Par défaut, l'appli choisit elle-même les départs (parkings, départs de sentier, hameaux) dans la zone.</p>
@@ -150,7 +184,7 @@
 
         <p id="formError" class="error" role="alert" hidden></p>
         <button id="btnGenerate" class="btn primary big" type="button">Trouver des itinéraires</button>
-        <p class="foot">Routage BRouter · départs Overpass · données © OpenStreetMap</p>
+        <p class="foot">Routage BRouter · départs Overpass · météo Open-Meteo · altitudes IGN · données © OpenStreetMap</p>
       </div>
 
       <!-- ======== Vue résultats ======== -->
@@ -159,6 +193,7 @@
           <button id="btnBack" class="btn ghost" type="button"><svg class="ic"><use href="#i-back"/></svg>Modifier</button>
           <button id="btnRegen" class="btn ghost" type="button"><svg class="ic"><use href="#i-refresh"/></svg>Relancer</button>
         </div>
+        <div id="mudBanner" class="mud" hidden></div>
         <div id="genBar" class="gen-bar" hidden>
           <div class="line"><span id="genText"></span><button id="btnStop" type="button">Arrêter</button></div>
           <div class="bar"><div id="barFill"></div></div>

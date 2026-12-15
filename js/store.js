@@ -15,6 +15,12 @@ export const DEFAULTS = {
   ascMin: 0,
   ascMax: 800,
   level: 'moyen',
+  quiet: 60, // tranquillité minimale visée, en %
+  surface: 'auto', // auto | hard | soil | mixed
+  mixHard: 50, // part de goudron en mode mixte
+  startTime: '09:00',
+  bestHour: false,
+  dayOffset: 0, // 0 = aujourd'hui (non conservé d'une session à l'autre)
   layer: 'topo',
   brouterUrl: '',
   profile: '', // dernier profil BRouter ayant répondu
@@ -32,7 +38,7 @@ export function loadSettings() {
       delete saved.end;
       delete saved.type;
     }
-    return { ...DEFAULTS, ...saved, version: 2 };
+    return { ...DEFAULTS, ...saved, dayOffset: 0, version: 2 };
   } catch {
     return { ...DEFAULTS };
   }
