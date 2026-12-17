@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBRouterClient, generateRoutes, RouteError, explainError, zoneTooSmall } from '../js/router.js';
+import { createBRouterClient, generateRoutes, RouteError, explainError, ascentHopeless, zoneTooSmall } from '../js/router.js';
 import { destination, distance, inZone, outsideFraction } from '../js/geo.js';
 
 const start = { lat: 45.0, lon: 6.0 };
@@ -116,8 +116,33 @@ test('critères stricts : un D+ hors fourchette ne sort jamais, même si c’est
   const zone = circle(10000);
   const { routes, stats } = await generateRoutes(client, { types: ['ab'], starts: starts3, zone, distMin: 7, distMax: 11, ascMax: 10, count: 3 });
   assert.equal(routes.length, 0);
-  assert.ok(stats.rejected.ascent > 0);
-  assert.match(explainEmpty(stats, []), /ne respecte tes critères|hors de la fourchette de D\+/);
+  assert.ok(stats.rejected.ascent + stats.hopeless.high > 0, 'écarté après calcul ou abandonné d’avance, jamais proposé');
+  assert.match(explainEmpty(stats, []), /ne respecte tes critères|hors de la fourchette de D\+|trop raides/);
+});
+
+test('ascentHopeless : seulement les cas évidents, avec marge', () => {
+  const win = { distMin: 10, distMax: 15, ascMin: 0, ascMax: 800 };
+  const r = (km, asc) => ({ distance: km * 1000, ascent: asc });
+  assert.equal(ascentHopeless(r(20, 1000), win), null, '50 m/km → 500 m à 10 km : possible');
+  assert.equal(ascentHopeless(r(12, 1000), win), null, '83 m/km → 833 m à 10 km : dans la marge de 15 %');
+  assert.equal(ascentHopeless(r(12, 1300), win), 'high', '108 m/km → 1083 m même à 10 km : sans espoir');
+  assert.equal(ascentHopeless(r(12, 300), { ...win, ascMin: 1000 }), 'low', '25 m/km → 375 m même à 15 km : trop plat');
+  assert.equal(ascentHopeless(r(12, 300), { ...win, ascMin: 400 }), null, '375 m ≥ 60 % de 400 m : on tente');
+  assert.equal(ascentHopeless(null, win), null);
+  assert.equal(ascentHopeless(r(12, 5000), {}), null, 'sans fenêtre : jamais jugé');
+});
+
+test('D+ partout hors de portée : la recherche s’arrête tôt avec un message clair', async () => {
+  let calls = 0;
+  const f = fakeFetch();
+  const fetchImpl = (...a) => { calls++; return f(...a); };
+  const client = createBRouterClient({ fetchImpl });
+  const zone = circle(10000);
+  const t = await generateRoutes(client, { types: ['ab'], starts: starts3, zone, distMin: 7, distMax: 11, ascMax: 10, count: 12, rng: seeded(3) });
+  assert.equal(t.routes.length, 0);
+  assert.equal(t.stats.stoppedEarly, 'ascent-high');
+  assert.ok(calls <= 14, `appels : ${calls}`);
+  assert.match(explainEmpty(t.stats, []), /trop raides/);
 });
 
 test('outOfCriteria : distance, D+ et calme, sans tolérance', () => {
@@ -319,4 +344,18 @@ test('génération : serveur saturé partout → message « saturé »', async (
   const { routes, stats, errors } = await generateRoutes(client, { types: ['loop'], starts: [start], zone, distMin: 10, distMax: 14, count: 3 });
   assert.equal(routes.length, 0);
   assert.match(explainEmpty(stats, errors), /saturé/);
+});
+
+test('réponse illisible (page HTML, corps coupé) : relancée, pas comptée comme échec définitif', async () => {
+  let n = 0;
+  const ok = JSON.stringify({ features: [{ geometry: { coordinates: [[1, 45, 100], [1.01, 45.01, 120]] }, properties: {} }] });
+  const fetchImpl = async () => {
+    n++;
+    const body = n === 1 ? '<html>502 Bad Gateway</html>' : ok;
+    return { ok: true, status: 200, json: async () => JSON.parse(body), text: async () => body };
+  };
+  const client = createBRouterClient({ fetchImpl, retryDelay: 1 });
+  const r = await client.route([{ lat: 45, lon: 1 }, { lat: 45.01, lon: 1.01 }]);
+  assert.equal(n, 2);
+  assert.ok(r.distance > 0);
 });

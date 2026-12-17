@@ -47,7 +47,7 @@ import { drawWeatherChart } from './wxchart.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.8.1 · calcul accéléré';
+const APP_VERSION = 'v0.8.2 · calcul suivi en direct';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -503,6 +503,49 @@ function validate() {
   return '';
 }
 
+// Avancement en direct : nombre de départs essayés, temps écoulé et, si le serveur de routage public
+// est lent, un avertissement (la lenteur vient alors de lui, pas de l'appli).
+const genInfo = { on: false, t0: 0, done: 0, total: 0, tried: 0, calls: 0, ms: [], timer: 0 };
+
+function netFetch(...a) {
+  const t = performance.now();
+  genInfo.calls++;
+  return fetch(...a).finally(() => {
+    genInfo.ms.push(performance.now() - t);
+    if (genInfo.ms.length > 12) genInfo.ms.shift();
+  });
+}
+
+const median = (a) => {
+  if (!a.length) return 0;
+  const b = a.slice().sort((x, y) => x - y);
+  return b[Math.floor(b.length / 2)];
+};
+
+function genStatusText() {
+  const s = Math.round((Date.now() - genInfo.t0) / 1000);
+  const el = s >= 60 ? `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, '0')} s` : `${s} s`;
+  const tried = genInfo.tried ? ` · ${genInfo.tried} départ${genInfo.tried > 1 ? 's' : ''} essayé${genInfo.tried > 1 ? 's' : ''}` : '';
+  const m = median(genInfo.ms.slice(-6));
+  const slow = genInfo.ms.length >= 3 && m > 4000 ? ` · serveur de routage lent (~${Math.round(m / 1000)} s par calcul)` : '';
+  return `${genInfo.done} / ${genInfo.total} itinéraires${tried} · ${el}${slow}`;
+}
+
+function renderGenStatus() {
+  if (genInfo.on) setGenBar(genStatusText(), Math.max(0.04, genInfo.done / Math.max(1, genInfo.total)));
+}
+
+function startGenStatus(total) {
+  Object.assign(genInfo, { on: true, t0: Date.now(), done: 0, total, tried: 0, calls: 0, ms: [] });
+  clearInterval(genInfo.timer);
+  genInfo.timer = setInterval(renderGenStatus, 1000);
+}
+
+function stopGenStatus() {
+  genInfo.on = false;
+  clearInterval(genInfo.timer);
+}
+
 function setGenBar(text, ratio) {
   $('genBar').hidden = text == null;
   if (text != null) {
@@ -576,6 +619,7 @@ async function generate({ append = false } = {}) {
       baseUrl: S.brouterUrl || DEFAULT_BROUTER_URL,
       profiles: customId ? [customId, ...std] : std,
       signal: ctl.signal,
+      fetchImpl: netFetch,
     });
     setGenBar('Recherche des points de départ…', 0.05);
 
@@ -609,8 +653,9 @@ async function generate({ append = false } = {}) {
         existing: base.map((x) => x.coords),
         idStart: append ? Math.max(0, ...base.map((x) => x.id)) + 1 : 1,
         signal: ctl.signal,
-        onProgress: ({ done, total }) => {
-          setGenBar(`${done} / ${total} itinéraires calculés…`, done / total);
+        onProgress: ({ done, total, tried }) => {
+          Object.assign(genInfo, { done, total, tried: tried || genInfo.tried });
+          renderGenStatus();
         },
         onRoute: (v) => {
           variants.push(v);
@@ -619,6 +664,7 @@ async function generate({ append = false } = {}) {
           else mapApi.setRoutes(shown(), selectedId, (id) => select(id));
         },
       });
+    startGenStatus(want);
     let { routes, errors, stats } = await run(starts);
     // Les parkings trouvés ne mènent à rien (impasses, hors réseau) : on retente avec des points répartis dans la zone.
     if (!routes.length && !S.start && source !== 'grille' && !ctl.signal.aborted) {
@@ -652,6 +698,7 @@ async function generate({ append = false } = {}) {
       formError(explainError(e));
     }
   } finally {
+    stopGenStatus();
     streaming = false;
     if (abortCtl === ctl) abortCtl = null;
   }

@@ -109,3 +109,10 @@ Un itinéraire hors critères n'est jamais proposé : distance dans la fourchett
 - **Requêtes Overpass doublées** : si un serveur ne répond pas en 3,5 s, le suivant est interrogé en parallèle et le premier qui répond l'emporte.
 - **Essayé et abandonné** : trois calculs BRouter en parallèle (le serveur public en refuse davantage, sans gain de temps) et une calibration de la distance avec abandon anticipé (aucun gain mesurable).
 - **Limite** : le goulot reste le serveur public brouter.de, lent et variable (en montagne, plusieurs minutes). Un BRouter auto-hébergé, à renseigner dans les Réglages, supprime cette variabilité.
+
+## Calcul : arrêt anticipé et suivi (v0.8.2)
+
+- **Départs sans espoir** : après chaque calcul de BRouter, si le D+ est hors de portée même ramené à la distance minimale (marge de 15 % côté maximum, 40 % côté minimum), le départ est abandonné au lieu de dépenser 5 à 10 appels de plus. Si au moins 8 départs sont dans ce cas et qu'ils font 75 % des essais, la recherche s'arrête et le dit (« trop raides pour le D+ maximum… »). Cela ne produit jamais d'itinéraire hors critères, seulement moins d'essais.
+- **Réponses illisibles** (page d'erreur du serveur public, corps coupé) : elles sont relancées comme les autres erreurs passagères, au lieu de brûler un départ. Dans un essai, 78 départs sur 80 avaient été perdus ainsi.
+- **Avancement en direct** : « 3 / 8 itinéraires · 4 départs essayés · 1 min 12 s », avec un avertissement « serveur de routage lent (~7 s par calcul) » quand le serveur public met plus de 4 s par appel.
+- **Mesures** : le même calcul de 8 itinéraires en Dordogne (37 appels) a pris 6 s quand brouter.de était calme et 147 s quand il était chargé (7,6 s par appel). L'appli ne maîtrise pas cette variation : seul un BRouter auto-hébergé la supprime.

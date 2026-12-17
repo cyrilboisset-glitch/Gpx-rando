@@ -124,8 +124,15 @@ export function createBRouterClient({
         code: classify(res.status, text),
       });
     }
-    const json = await res.json();
-    const feat = json.features && json.features[0];
+    // Réponse coupée ou page d'erreur HTML du serveur public : passager, on relance au lieu de compter un échec définitif.
+    let json;
+    try {
+      json = await res.json();
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      throw new RouteError('réponse illisible', { code: 'busy' });
+    }
+    const feat = json && json.features && json.features[0];
     if (!feat || !feat.geometry) throw new RouteError('réponse vide', { code: 'noroute' });
     const coords = feat.geometry.coordinates.map((c) => ({
       lon: c[0],
@@ -250,7 +257,7 @@ export const MAX_LOOP_OVERLAP = 0.08;
  */
 export async function buildLoop(client, {
   start, zone, target, brg, rng = Math.random, tolerance = 0.15,
-  maxOverlap = MAX_LOOP_OVERLAP, maxRelError = MAX_REL_ERROR, attempts = 3, variety = 0,
+  maxOverlap = MAX_LOOP_OVERLAP, maxRelError = MAX_REL_ERROR, attempts = 3, variety = 0, win,
 }) {
   const wobble = [0, 1, 2].map(() => (rng() - 0.5) * (0.24 + variety * 0.3));
   const stretch = 1 + (rng() - 0.5) * variety * 1.2; // variety 0 = cercle régulier
@@ -264,6 +271,8 @@ export async function buildLoop(client, {
   for (let attempt = 0; attempt < attempts; attempt++) {
     const wps = loopWaypoints(start, brg, diam, wobble, stretch).map((p) => pullIntoZone(zone, start, p));
     let r = cleanRoute(await client.route([start, ...wps, start]));
+    const hope = hopelessOf(r, win);
+    if (hope) return hope; // D+ hors de portée ici : on ne dépense pas d'autres appels sur ce départ
     let overlap = overlapFraction(r.coords);
     if (overlap > maxOverlap) {
       const r2 = await twoStageLoop(client, start, wps);
@@ -317,12 +326,31 @@ async function twoStageLoop(client, start, wps) {
   return cleanRoute({ coords: out.coords.concat(back.coords.slice(1)), distance: out.distance + back.distance });
 }
 
+/**
+ * Un départ est-il sans espoir côté D+ ? Le D+ croît à peu près avec la distance : si, même ramené à la
+ * distance minimale demandée, le tracé dépasse nettement le D+ maximum (ou si, à la distance maximale, il
+ * reste très en dessous du D+ minimum), inutile de payer d'autres appels de routage sur ce départ.
+ * Marges larges (15 % / 40 %) : on n'abandonne que les cas évidents, et ça ne produit jamais de parcours
+ * hors critères, seulement moins d'essais.
+ */
+export function ascentHopeless(r, { distMin, distMax, ascMin = 0, ascMax = Infinity } = {}) {
+  if (!r || !(r.distance > 0) || typeof r.ascent !== 'number' || !Number.isFinite(distMin)) return null;
+  const perM = r.ascent / r.distance;
+  if (Number.isFinite(ascMax) && perM * distMin * 1000 > ascMax * 1.15) return 'high';
+  if (ascMin > 0 && Number.isFinite(distMax) && perM * distMax * 1000 < ascMin * 0.6) return 'low';
+  return null;
+}
+const hopelessOf = (r, win) => {
+  const h = win && ascentHopeless(r, win);
+  return h ? { hopeless: h } : null;
+};
+
 /** Écarte les tracés très éloignés de la distance visée (départ mal situé sur le réseau, etc.). */
 const MAX_REL_ERROR = 0.4;
 const acceptable = (best, max = MAX_REL_ERROR) => (best && best.rel <= max ? best : null);
 
 /** Un aller-retour dans la direction `brg`. */
-export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.15, maxRelError = MAX_REL_ERROR, attempts = 3 }) {
+export async function buildOutAndBack(client, { start, zone, target, brg, tolerance = 0.15, maxRelError = MAX_REL_ERROR, attempts = 3, win }) {
   const half = target / 2;
   brg = steer(zone, start, brg, half / DETOUR / 0.92);
   const room = rayExit(zone, start, brg);
@@ -334,6 +362,9 @@ export async function buildOutAndBack(client, { start, zone, target, brg, tolera
   for (let attempt = 0; attempt < attempts; attempt++) {
     const turn = destination(start, brg, d);
     const r = await client.route([start, turn]);
+    // Aller-retour : le D+ total est celui de l'aller + celui du retour (≈ somme des deux sens).
+    const hope = hopelessOf({ distance: r.distance * 2, ascent: r.ascent + r.descent }, win);
+    if (hope) return hope;
     const out = outsideFraction(zone, r.coords, 150);
     if (out > 0.02) {
       d *= 0.8;
@@ -358,7 +389,7 @@ export async function buildOutAndBack(client, { start, zone, target, brg, tolera
 }
 
 /** Un trajet A → B : B est choisi automatiquement dans la direction `brg`. */
-export async function buildAB(client, { start, zone, target, brg, tolerance = 0.2, maxRelError = MAX_REL_ERROR, attempts = 3 }) {
+export async function buildAB(client, { start, zone, target, brg, tolerance = 0.2, maxRelError = MAX_REL_ERROR, attempts = 3, win }) {
   brg = steer(zone, start, brg, target / DETOUR / 0.92);
   const room = rayExit(zone, start, brg);
   const cap = room * 0.92;
@@ -369,6 +400,8 @@ export async function buildAB(client, { start, zone, target, brg, tolerance = 0.
   for (let attempt = 0; attempt < attempts; attempt++) {
     const end = pullIntoZone(zone, start, destination(start, brg, d));
     const r = cleanRoute(await client.route([start, end]));
+    const hope = hopelessOf(r, win);
+    if (hope) return hope;
     const out = outsideFraction(zone, r.coords, 150);
     if (out > 0.02) {
       d *= 0.8;
@@ -448,7 +481,7 @@ export async function generateRoutes(client, opts) {
   };
 
   // Bilan des essais : sert à expliquer à l'utilisateur pourquoi rien n'est sorti.
-  const stats = { tried: 0, duplicates: 0, noLoop: 0, tooFar: 0, overloaded: 0, offline: 0, isolated: 0, other: 0, retried: false, rejected: { distance: 0, ascent: 0, calm: 0 } };
+  const stats = { tried: 0, duplicates: 0, noLoop: 0, tooFar: 0, overloaded: 0, offline: 0, isolated: 0, other: 0, retried: false, hopeless: { high: 0, low: 0 }, stoppedEarly: null, rejected: { distance: 0, ascent: 0, calm: 0 } };
   // Fenêtre de distance acceptée, en relatif : sert à régler la précision des constructeurs.
   const relWin = Math.max(0.05, (distMax - distMin) / (distMin + distMax));
   let fatal = false;
@@ -462,6 +495,15 @@ export async function generateRoutes(client, opts) {
     return 'other';
   };
 
+  // Presque tous les départs essayés sont hors de portée côté D+ : inutile d'insister (et d'attendre des minutes).
+  const systemicAscent = () => {
+    if (stats.stoppedEarly) return true;
+    if (results.length) return false;
+    const n = stats.hopeless.high + stats.hopeless.low;
+    if (n >= 8 && n >= stats.tried * 0.75) stats.stoppedEarly = stats.hopeless.high >= stats.hopeless.low ? 'ascent-high' : 'ascent-low';
+    return Boolean(stats.stoppedEarly);
+  };
+
   /** Une passe de calcul. Les critères restent les mêmes à chaque passe. */
   const pass = async (nJobs) => {
     const base = rng() * 360;
@@ -471,9 +513,9 @@ export async function generateRoutes(client, opts) {
       startIdx: i % order.length,
       brg: wrap360(base + i * 137.5 + (rng() - 0.5) * 20), // angle d'or : directions bien réparties
     }));
-    const extra = { maxRelError: relWin, tolerance: Math.min(0.15, Math.max(0.03, relWin * 0.8)), attempts: 4 };
+    const extra = { maxRelError: relWin, tolerance: Math.min(0.15, Math.max(0.03, relWin * 0.8)), attempts: 4, win: { distMin, distMax, ascMin, ascMax } };
     let next = 0;
-    onProgress({ done: results.length, total: count });
+    onProgress({ done: results.length, total: count, tried: stats.tried });
 
     const worker = async () => {
       while (!fatal && !(signal && signal.aborted) && results.length < count) {
@@ -489,6 +531,11 @@ export async function generateRoutes(client, opts) {
             // Plus on a déjà essayé, plus les formes de boucles sont variées.
             const variety = Math.min(1, 0.35 + (i / Math.max(1, count)) * 0.4);
             const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng, variety, ...extra });
+            if (r && r.hopeless) {
+              stats.hopeless[r.hopeless]++;
+              if (systemicAscent()) break;
+              continue; // D+ hors de portée depuis ce départ : un autre départ sera peut-être moins raide
+            }
             if (r && (results.some((x) => isDuplicate(r.coords, x.coords)) || existing.some((c) => isDuplicate(r.coords, c)))) {
               stats.duplicates++; // quasi identique à une variante déjà trouvée : on tente un autre départ / sens
               continue;
@@ -518,7 +565,8 @@ export async function generateRoutes(client, opts) {
             errors.push(e);
           }
         }
-        onProgress({ done: Math.min(results.length, count), total: count });
+        onProgress({ done: Math.min(results.length, count), total: count, tried: stats.tried });
+        if (systemicAscent()) return;
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, nJobs) }, worker));
@@ -526,7 +574,7 @@ export async function generateRoutes(client, opts) {
 
   await pass(Math.ceil(count * 2));
   // Presque rien : une 2e passe avec d'autres directions, mais les mêmes critères.
-  if (results.length < Math.min(2, count) && !fatal && !(signal && signal.aborted)) {
+  if (results.length < Math.min(2, count) && !fatal && !stats.stoppedEarly && !(signal && signal.aborted)) {
     stats.retried = true;
     await pass(Math.ceil(count * 1.4));
   }
@@ -547,6 +595,12 @@ export function outOfCriteria(v, { distMin, distMax, ascMin = 0, ascMax = Infini
 
 /** Message clair quand aucun itinéraire n'a pu être calculé. */
 export function explainEmpty(stats, errors = []) {
+  if (stats && stats.stoppedEarly === 'ascent-high') {
+    return `Recherche arrêtée : sur ${stats.tried} départs essayés, ${stats.hopeless.high} sont trop raides pour le D+ maximum demandé. Augmente le D+ maximum ou réduis la distance, ou choisis une zone moins montagneuse.`;
+  }
+  if (stats && stats.stoppedEarly === 'ascent-low') {
+    return `Recherche arrêtée : sur ${stats.tried} départs essayés, ${stats.hopeless.low} sont trop plats pour le D+ minimum demandé. Baisse le D+ minimum ou allonge la distance, ou choisis une zone plus vallonnée.`;
+  }
   if (stats && stats.tried) {
     if (stats.offline >= stats.noLoop && stats.offline > stats.overloaded) return explainError(errors[0] || new RouteError('', { code: 'network' }));
     const rjAll = stats.rejected ? stats.rejected.distance + stats.rejected.ascent + stats.rejected.calm : 0;
