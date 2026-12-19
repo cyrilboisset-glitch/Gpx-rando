@@ -47,10 +47,24 @@ import { drawWeatherChart } from './wxchart.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.8.2 · calcul suivi en direct';
+const APP_VERSION = 'v0.9 · recherche en arrière-plan';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
+
+// Recherche en arrière-plan (APK) : service au premier plan + notification, pour que la recherche continue
+// écran éteint ou appli en arrière-plan. Sans effet dans un navigateur ou avec une ancienne coquille.
+const bg = {
+  call(name, ...a) {
+    try {
+      if (nativeBridge && typeof nativeBridge[name] === 'function') nativeBridge[name](...a);
+    } catch { /* ancienne version de la coquille */ }
+  },
+  start: (t) => bg.call('bgStart', t),
+  update: (t) => bg.call('bgUpdate', t),
+  stop: () => bg.call('bgStop'),
+  notify: (title, text) => bg.call('bgNotify', title, text),
+};
 
 const TYPE_NAMES = { loop: 'Boucle', 'out-back': 'Aller-retour', ab: 'Trajet A → B', custom: 'Mon tracé' };
 const nameOf = (v) => v.title || TYPE_NAMES[v.type];
@@ -505,7 +519,7 @@ function validate() {
 
 // Avancement en direct : nombre de départs essayés, temps écoulé et, si le serveur de routage public
 // est lent, un avertissement (la lenteur vient alors de lui, pas de l'appli).
-const genInfo = { on: false, t0: 0, done: 0, total: 0, tried: 0, calls: 0, ms: [], timer: 0 };
+const genInfo = { on: false, t0: 0, done: 0, total: 0, tried: 0, calls: 0, ms: [], timer: 0, round: 0, hopeHigh: 0, waiting: false, bgAt: 0 };
 
 function netFetch(...a) {
   const t = performance.now();
@@ -528,15 +542,29 @@ function genStatusText() {
   const tried = genInfo.tried ? ` · ${genInfo.tried} départ${genInfo.tried > 1 ? 's' : ''} essayé${genInfo.tried > 1 ? 's' : ''}` : '';
   const m = median(genInfo.ms.slice(-6));
   const slow = genInfo.ms.length >= 3 && m > 4000 ? ` · serveur de routage lent (~${Math.round(m / 1000)} s par calcul)` : '';
-  return `${genInfo.done} / ${genInfo.total} itinéraires${tried} · ${el}${slow}`;
+  let note = '';
+  if (genInfo.waiting) note = ' · en attente du réseau…';
+  else if (!genInfo.done && genInfo.round) {
+    note = ` · rien ne respecte encore tes critères : la recherche continue (ronde ${genInfo.round})`;
+    if (genInfo.hopeHigh >= 8) note += ' · le D+ maximum est probablement trop bas pour ce secteur';
+  }
+  return `${genInfo.done} / ${genInfo.total} itinéraires${tried} · ${el}${slow}${note}`;
 }
 
 function renderGenStatus() {
-  if (genInfo.on) setGenBar(genStatusText(), Math.max(0.04, genInfo.done / Math.max(1, genInfo.total)));
+  if (!genInfo.on) return;
+  const text = genStatusText();
+  setGenBar(text, Math.max(0.04, genInfo.done / Math.max(1, genInfo.total)));
+  // Notification persistante : mise à jour toutes les 15 s au plus.
+  if (Date.now() - genInfo.bgAt > 15000) {
+    genInfo.bgAt = Date.now();
+    bg.update(text);
+  }
 }
 
 function startGenStatus(total) {
-  Object.assign(genInfo, { on: true, t0: Date.now(), done: 0, total, tried: 0, calls: 0, ms: [] });
+  Object.assign(genInfo, { on: true, t0: Date.now(), done: 0, total, tried: 0, calls: 0, ms: [], round: 0, hopeHigh: 0, waiting: false, bgAt: Date.now() });
+  bg.start('Recherche d’itinéraires en cours…');
   clearInterval(genInfo.timer);
   genInfo.timer = setInterval(renderGenStatus, 1000);
 }
@@ -544,6 +572,7 @@ function startGenStatus(total) {
 function stopGenStatus() {
   genInfo.on = false;
   clearInterval(genInfo.timer);
+  bg.stop();
 }
 
 function setGenBar(text, ratio) {
@@ -625,12 +654,14 @@ async function generate({ append = false } = {}) {
 
     // 1. Points de départ
     let starts;
+    let poolStarts = [];
     let source = 'imposé';
     if (S.start) {
       starts = [{ ...S.start, label: 'Départ imposé' }];
     } else {
       const found = await startsP;
       source = found.source;
+      poolStarts = found.candidates;
       starts = pickSpread(found.candidates, Math.max(want, 8));
       if (source === 'grille') {
         toast('Départs choisis au hasard dans la zone (parkings indisponibles) — vérifie l’accès sur la carte.', { ms: 6000 });
@@ -653,12 +684,27 @@ async function generate({ append = false } = {}) {
         existing: base.map((x) => x.coords),
         idStart: append ? Math.max(0, ...base.map((x) => x.id)) + 1 : 1,
         signal: ctl.signal,
-        onProgress: ({ done, total, tried }) => {
-          Object.assign(genInfo, { done, total, tried: tried || genInfo.tried });
+        persist: {
+          haveBase: append,
+          // Chaque ronde repart de départs neufs : le reste des parkings trouvés, puis des points tirés dans la zone.
+          nextStarts: S.start
+            ? null
+            : (round, dead) => {
+                const key = (p) => `${p.lat.toFixed(4)},${p.lon.toFixed(4)}`;
+                const pool = poolStarts.filter((p) => !dead.has(key(p)));
+                const fresh = gridCandidates(zone, 24).filter((p) => !dead.has(key(p)));
+                return pickSpread([...pool, ...fresh], 10);
+              },
+        },
+        onProgress: ({ done, total, tried, round, hopeHigh, waiting }) => {
+          Object.assign(genInfo, { done, total, tried: tried || genInfo.tried, round: round || genInfo.round, hopeHigh: hopeHigh ?? genInfo.hopeHigh, waiting: Boolean(waiting) });
           renderGenStatus();
         },
         onRoute: (v) => {
           variants.push(v);
+          if (document.hidden && variants.filter((x) => x.type !== 'custom').length === 1 && !append) {
+            bg.notify('Rando Calme', 'Premier itinéraire trouvé — la recherche continue.');
+          }
           renderList();
           if (!append && variants.filter((x) => x.type !== 'custom').length === 1) select(v.id, { fit: true });
           else mapApi.setRoutes(shown(), selectedId, (id) => select(id));
@@ -667,7 +713,7 @@ async function generate({ append = false } = {}) {
     startGenStatus(want);
     let { routes, errors, stats } = await run(starts);
     // Les parkings trouvés ne mènent à rien (impasses, hors réseau) : on retente avec des points répartis dans la zone.
-    if (!routes.length && !S.start && source !== 'grille' && !ctl.signal.aborted) {
+    if (!routes.length && !S.start && source !== 'grille' && !ctl.signal.aborted && !stats.timedOut) {
       setGenBar('Autres points de départ…', 0.05);
       toast('Aucun parcours depuis les parkings : essai avec d’autres points de la zone.', { ms: 4000 });
       ({ routes, errors, stats } = await run(pickSpread(gridCandidates(zone, 24), 8)));
@@ -684,6 +730,7 @@ async function generate({ append = false } = {}) {
       return;
     }
     finishResults(target, errors, want);
+    if (document.hidden) bg.notify('Rando Calme', `Recherche terminée : ${variants.filter((x) => x.type !== 'custom').length} itinéraire(s) trouvé(s).`);
   } catch (e) {
     if (e && e.name === 'AbortError') {
       // Arrêt demandé : on garde ce qui a déjà été trouvé.
@@ -698,9 +745,12 @@ async function generate({ append = false } = {}) {
       formError(explainError(e));
     }
   } finally {
-    stopGenStatus();
-    streaming = false;
-    if (abortCtl === ctl) abortCtl = null;
+    // Une recherche relancée entre-temps a pris la main : on ne coupe ni son suivi ni son service.
+    if (abortCtl === ctl) {
+      abortCtl = null;
+      stopGenStatus();
+      streaming = false;
+    }
   }
 }
 

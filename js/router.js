@@ -449,6 +449,9 @@ export async function generateRoutes(client, opts) {
     existing = [], // tracés déjà affichés : on n'en redonne pas de quasi identiques
     idStart = 1,
     signal,
+    // Recherche insistante : on enchaîne les rondes (nouveaux départs, nouvelles directions) tant qu'il
+    // n'y a pas de résultat, ou jusqu'à `count`. Les critères restent exactement les mêmes.
+    persist = null, // { nextStarts(round, dead) → départs, maxMs, stagnationRounds, haveBase }
   } = opts;
   if (!starts || !starts.length) throw new RouteError('aucun point de départ', { code: 'nostart' });
   const target = ((distMin + distMax) / 2) * 1000;
@@ -486,6 +489,15 @@ export async function generateRoutes(client, opts) {
   const relWin = Math.max(0.05, (distMax - distMin) / (distMin + distMax));
   let fatal = false;
   let netFails = 0;
+  let roundBoost = 0; // les rondes suivantes varient davantage la forme des boucles
+  const dead = new Set(); // départs sans espoir côté D+ (inutile d'y revenir)
+  const hl = new Map();
+  const startKey = (s) => `${s.lat.toFixed(4)},${s.lon.toFixed(4)}`;
+  const pause = (ms) =>
+    new Promise((resolve) => {
+      const t = setTimeout(resolve, ms);
+      if (signal) signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+    });
 
   const classifyFail = (e) => {
     if (!(e instanceof RouteError)) return 'other';
@@ -497,6 +509,7 @@ export async function generateRoutes(client, opts) {
 
   // Presque tous les départs essayés sont hors de portée côté D+ : inutile d'insister (et d'attendre des minutes).
   const systemicAscent = () => {
+    if (persist) return false; // en mode insistant, on ne renonce jamais de soi-même
     if (stats.stoppedEarly) return true;
     if (results.length) return false;
     const n = stats.hopeless.high + stats.hopeless.low;
@@ -505,9 +518,9 @@ export async function generateRoutes(client, opts) {
   };
 
   /** Une passe de calcul. Les critères restent les mêmes à chaque passe. */
-  const pass = async (nJobs) => {
+  const pass = async (nJobs, list = starts) => {
     const base = rng() * 360;
-    const order = shuffleStarts(starts, rng);
+    const order = shuffleStarts(list, rng);
     const jobs = Array.from({ length: nJobs }, (_, i) => ({
       type: types[i % types.length],
       startIdx: i % order.length,
@@ -529,10 +542,13 @@ export async function generateRoutes(client, opts) {
           stats.tried++;
           try {
             // Plus on a déjà essayé, plus les formes de boucles sont variées.
-            const variety = Math.min(1, 0.35 + (i / Math.max(1, count)) * 0.4);
+            const variety = Math.min(1, 0.35 + (i / Math.max(1, count)) * 0.4 + roundBoost);
             const r = await build(client, { start: s, zone, target, brg: wrap360(job.brg + k * 40), rng, variety, ...extra });
             if (r && r.hopeless) {
               stats.hopeless[r.hopeless]++;
+              const key = startKey(s);
+              hl.set(key, (hl.get(key) || 0) + 1);
+              if (hl.get(key) >= 2) dead.add(key);
               if (systemicAscent()) break;
               continue; // D+ hors de portée depuis ce départ : un autre départ sera peut-être moins raide
             }
@@ -557,6 +573,15 @@ export async function generateRoutes(client, opts) {
               break;
             }
             if (kind === 'offline' && ++netFails >= 4) {
+              if (persist) {
+                // Pas de réseau (tunnel, veille…) : on attend son retour au lieu d'abandonner.
+                stats.waiting = true;
+                onProgress({ done: results.length, total: count, tried: stats.tried, waiting: true });
+                await pause(15000);
+                stats.waiting = false;
+                netFails = 0;
+                continue;
+              }
               errors.push(e);
               fatal = true;
               break;
@@ -565,7 +590,7 @@ export async function generateRoutes(client, opts) {
             errors.push(e);
           }
         }
-        onProgress({ done: Math.min(results.length, count), total: count, tried: stats.tried });
+        onProgress({ done: Math.min(results.length, count), total: count, tried: stats.tried, round: stats.rounds, hopeHigh: stats.hopeless.high });
         if (systemicAscent()) return;
       }
     };
@@ -573,10 +598,50 @@ export async function generateRoutes(client, opts) {
   };
 
   await pass(Math.ceil(count * 2));
-  // Presque rien : une 2e passe avec d'autres directions, mais les mêmes critères.
-  if (results.length < Math.min(2, count) && !fatal && !stats.stoppedEarly && !(signal && signal.aborted)) {
-    stats.retried = true;
-    await pass(Math.ceil(count * 1.4));
+  if (!persist) {
+    // Presque rien : une 2e passe avec d'autres directions, mais les mêmes critères.
+    if (results.length < Math.min(2, count) && !fatal && !stats.stoppedEarly && !(signal && signal.aborted)) {
+      stats.retried = true;
+      await pass(Math.ceil(count * 1.4));
+    }
+    return { routes: results, errors, stats };
+  }
+
+  // Rondes successives : nouveaux départs, directions et formes, jusqu'à avoir `count` itinéraires.
+  const t0 = Date.now();
+  const maxMs = persist.maxMs ?? 3 * 3600 * 1000;
+  const maxStale = persist.stagnationRounds ?? 4;
+  let stale = 0;
+  let round = 0;
+  while (results.length < count && !fatal && !(signal && signal.aborted)) {
+    if (Date.now() - t0 > maxMs) {
+      stats.timedOut = true;
+      break;
+    }
+    // Déjà quelque chose (ou « plus d'itinéraires » sur une liste existante) : on s'arrête quand plus rien de neuf ne sort.
+    if ((results.length || persist.haveBase) && stale >= maxStale) {
+      stats.stalled = true;
+      break;
+    }
+    round++;
+    stats.rounds = round;
+    roundBoost = Math.min(0.4, round * 0.08);
+    let list = starts;
+    if (persist.nextStarts) {
+      try {
+        const l = await persist.nextStarts(round, dead);
+        if (l && l.length) list = l;
+      } catch { /* on garde les départs actuels */ }
+    }
+    onProgress({ done: results.length, total: count, tried: stats.tried, round, hopeHigh: stats.hopeless.high });
+    const before = results.length;
+    const over = stats.overloaded;
+    await pass(Math.max(6, count), list);
+    stale = results.length > before ? 0 : stale + 1;
+    // Serveur saturé : on le laisse respirer, de plus en plus longtemps. Ronde sans résultat : petite pause
+    // aussi, pour ne pas marteler le serveur public (ni la batterie) pendant des heures.
+    if (stats.overloaded > over) await pause(Math.min(60000, 5000 * round));
+    else if (stale > 0) await pause(Math.min(30000, (persist.pauseMs ?? 3000) * stale));
   }
   return { routes: results, errors, stats };
 }
@@ -595,6 +660,9 @@ export function outOfCriteria(v, { distMin, distMax, ascMin = 0, ascMax = Infini
 
 /** Message clair quand aucun itinéraire n'a pu être calculé. */
 export function explainEmpty(stats, errors = []) {
+  if (stats && stats.timedOut) {
+    return `Aucun itinéraire trouvé après 3 h de recherche (${stats.tried} départs essayés). Assouplis un critère : D+ maximum, distance, tranquillité, ou agrandis la zone.`;
+  }
   if (stats && stats.stoppedEarly === 'ascent-high') {
     return `Recherche arrêtée : sur ${stats.tried} départs essayés, ${stats.hopeless.high} sont trop raides pour le D+ maximum demandé. Augmente le D+ maximum ou réduis la distance, ou choisis une zone moins montagneuse.`;
   }

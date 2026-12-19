@@ -359,3 +359,69 @@ test('réponse illisible (page HTML, corps coupé) : relancée, pas comptée com
   assert.equal(n, 2);
   assert.ok(r.distance > 0);
 });
+
+// ------------------------------------------------------------ Recherche insistante (rondes)
+function terrainFetch(goodStart) {
+  const base = fakeFetch();
+  return async (url) => {
+    const u = new URL(url);
+    const res = await base(url);
+    const first = u.searchParams.get('lonlats').split('|')[0].split(',').map(Number);
+    const good = Math.abs(first[0] - goodStart.lon) < 1e-4 && Math.abs(first[1] - goodStart.lat) < 1e-4;
+    const g = await res.json();
+    g.features[0].geometry.coordinates = g.features[0].geometry.coordinates.map((c, i) => [c[0], c[1], good ? 300 : 300 + (i % 2) * 40]);
+    return { ok: true, status: 200, json: async () => g };
+  };
+}
+
+test('mode insistant : continue en rondes jusqu’à trouver, avec de nouveaux départs', async () => {
+  const good = destination(start, 45, 2000);
+  const bad = [start, destination(start, 90, 2500), destination(start, 210, 2500)];
+  const client = createBRouterClient({ fetchImpl: terrainFetch(good), retryDelay: 1, profiles: ['p'] });
+  const rounds = [];
+  const crit = { distMin: 9, distMax: 13, ascMax: 200, count: 2, rng: seeded(11) };
+  const sans = await generateRoutes(client, { types: ['out-back'], starts: bad, zone: circle(10000), ...crit });
+  assert.equal(sans.routes.length, 0, 'sans mode insistant : rien');
+  const t = await generateRoutes(client, {
+    types: ['out-back'], starts: bad, zone: circle(10000), ...crit,
+    persist: { nextStarts: (round) => { rounds.push(round); return round >= 2 ? [good] : bad; }, maxMs: 60000, pauseMs: 0 },
+  });
+  assert.ok(rounds.length >= 2, `rondes : ${rounds}`);
+  assert.ok(t.routes.length >= 1, 'trouvé à la ronde suivante');
+  for (const r of t.routes) assert.equal(outOfCriteria(r, { distMin: 9, distMax: 13, ascMax: 200 }), null);
+  assert.equal(t.stats.stoppedEarly, null, 'jamais d’arrêt de lui-même sans résultat');
+});
+
+test('mode insistant : l’utilisateur peut arrêter, on rend ce qui a été trouvé sans erreur', async () => {
+  const ctl = new AbortController();
+  let calls = 0;
+  const f = fakeFetch();
+  const client = createBRouterClient({ fetchImpl: (...a) => { if (++calls === 30) ctl.abort(); return f(...a); }, signal: ctl.signal, retryDelay: 1 });
+  let err = null;
+  let out = null;
+  try {
+    out = await generateRoutes(client, { types: ['ab'], starts: starts3, zone: circle(10000), distMin: 7, distMax: 11, ascMax: 10, count: 5, rng: seeded(4), signal: ctl.signal, persist: { maxMs: 60000, pauseMs: 0 } });
+  } catch (e) { err = e; }
+  assert.ok(err ? err.name === 'AbortError' : out.routes.length === 0);
+  assert.ok(calls >= 30, 'il a bien continué jusqu’à l’arrêt');
+});
+
+test('mode insistant : « plus d’itinéraires » s’arrête quand plus rien de neuf ne sort', async () => {
+  const client = createBRouterClient({ fetchImpl: fakeFetch(), retryDelay: 1 });
+  const t = await generateRoutes(client, {
+    types: ['ab'], starts: starts3, zone: circle(10000), distMin: 7, distMax: 11, ascMax: 10, count: 4, rng: seeded(2),
+    persist: { haveBase: true, stagnationRounds: 2, maxMs: 60000, pauseMs: 0 },
+  });
+  assert.equal(t.routes.length, 0);
+  assert.equal(t.stats.stalled, true);
+});
+
+test('mode insistant : durée maximale respectée', async () => {
+  const client = createBRouterClient({ fetchImpl: fakeFetch(), retryDelay: 1 });
+  const t = await generateRoutes(client, {
+    types: ['ab'], starts: starts3, zone: circle(10000), distMin: 7, distMax: 11, ascMax: 10, count: 4, rng: seeded(2),
+    persist: { maxMs: 50, pauseMs: 0 },
+  });
+  assert.equal(t.stats.timedOut, true);
+  assert.match(explainEmpty(t.stats, []), /3 h de recherche/);
+});

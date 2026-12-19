@@ -4,7 +4,11 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.app.NotificationManager;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -38,6 +42,7 @@ public class MainActivity extends Activity {
     private static final String HOST = "appassets.androidplatform.net";
     private static final int REQ_LOCATION = 42;
     private static final int REQ_FILE = 43;
+    private static final int REQ_NOTIF = 44;
 
     private WebView web;
     private GeolocationPermissions.Callback pendingGeoCb;
@@ -137,6 +142,7 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
+        if (code == REQ_NOTIF) askBatteryOnce(); // la notification d'abord, puis la dispense d'économie d'énergie
         if (code == REQ_LOCATION && pendingGeoCb != null) {
             pendingGeoCb.invoke(pendingGeoOrigin, hasLocationPermission(), false);
             pendingGeoCb = null;
@@ -151,6 +157,43 @@ public class MainActivity extends Activity {
             fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
             fileCallback = null;
         }
+    }
+
+    /** Quand l'appli passe en arrière-plan, on garde les minuteries JavaScript actives (la recherche continue). */
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (web != null) web.resumeTimers();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopService(new Intent(this, SearchService.class));
+        super.onDestroy();
+    }
+
+    /** Autorisation d'afficher les notifications (Android 13+), demandée une seule fois. */
+    private void askNotificationsOnce() {
+        SharedPreferences p = getSharedPreferences("rc", MODE_PRIVATE);
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                || p.getBoolean("notifAsked", false)) {
+            askBatteryOnce();
+            return;
+        }
+        p.edit().putBoolean("notifAsked", true).apply();
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+    }
+
+    /** Dispense d'économie d'énergie (sinon Xiaomi coupe la recherche écran éteint), demandée une seule fois. */
+    private void askBatteryOnce() {
+        SharedPreferences p = getSharedPreferences("rc", MODE_PRIVATE);
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (pm.isIgnoringBatteryOptimizations(getPackageName()) || p.getBoolean("batAsked", false)) return;
+        p.edit().putBoolean("batAsked", true).apply();
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception ignored) { }
     }
 
     @Override
@@ -182,6 +225,47 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            });
+        }
+
+        /** Démarre le service de recherche en arrière-plan (notification permanente + anti-veille). */
+        @JavascriptInterface
+        public void bgStart(final String text) {
+            runOnUiThread(() -> {
+                askNotificationsOnce();
+                Intent i = new Intent(MainActivity.this, SearchService.class).putExtra(SearchService.EXTRA_TEXT, text);
+                try {
+                    startForegroundService(i);
+                } catch (Exception ignored) { }
+            });
+        }
+
+        /** Met à jour le texte de la notification de recherche. */
+        @JavascriptInterface
+        public void bgUpdate(final String text) {
+            if (!SearchService.running) return;
+            runOnUiThread(() -> {
+                try {
+                    startForegroundService(new Intent(MainActivity.this, SearchService.class)
+                            .putExtra(SearchService.EXTRA_TEXT, text));
+                } catch (Exception ignored) { }
+            });
+        }
+
+        @JavascriptInterface
+        public void bgStop() {
+            runOnUiThread(() -> stopService(new Intent(MainActivity.this, SearchService.class)));
+        }
+
+        /** Notification ponctuelle (itinéraire trouvé, recherche terminée). */
+        @JavascriptInterface
+        public void bgNotify(final String title, final String text) {
+            runOnUiThread(() -> {
+                try {
+                    SearchService.ensureChannels(MainActivity.this);
+                    ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(SearchService.ID_DONE,
+                            SearchService.build(MainActivity.this, SearchService.CH_DONE, title, text, false));
+                } catch (Exception ignored) { }
             });
         }
 
