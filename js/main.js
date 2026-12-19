@@ -44,10 +44,11 @@ import {
 } from './weather.js';
 import { refineWithIgn, slopeStats } from './alti.js';
 import { drawWeatherChart } from './wxchart.js';
+import { fetchManifest, compareVersion, apkUrl, DEFAULT_UPDATE_BASE } from './update.js';
 
 const $ = (id) => document.getElementById(id);
 const S = loadSettings();
-const APP_VERSION = 'v0.9 · recherche en arrière-plan';
+const APP_VERSION = 'v0.10 · mise à jour intégrée';
 
 // Dans l'APK, la WebView expose window.AndroidBridge (enregistrement et partage natifs).
 const nativeBridge = typeof window.AndroidBridge !== 'undefined' ? window.AndroidBridge : null;
@@ -2111,16 +2112,110 @@ $('nQuit').addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------------- Réglages
+// Mise à jour de l'appli : le fichier version.json publié avec l'APK donne la dernière version ; l'APK est
+// téléchargé par la coquille Android (empreinte SHA-256 vérifiée) puis installé par-dessus l'ancien.
+const upd = { manifest: null, downloaded: false, busy: false };
+
+function installedVersion() {
+  try {
+    if (nativeBridge && nativeBridge.appVersionCode) {
+      return { code: Number(nativeBridge.appVersionCode()) || 0, name: nativeBridge.appVersionName ? nativeBridge.appVersionName() : '' };
+    }
+  } catch { /* coquille ancienne */ }
+  return { code: 0, name: '' };
+}
+
+function updUi(text, { pct = null, install = null } = {}) {
+  $('updInfo').textContent = text;
+  $('updBar').hidden = pct == null;
+  if (pct != null) $('updFill').style.width = `${pct}%`;
+  if (install != null) {
+    $('btnUpdInstall').hidden = !install;
+    $('btnUpdInstall').textContent = upd.downloaded ? 'Installer' : 'Télécharger et installer';
+  }
+}
+
+async function checkUpdate({ silent = false } = {}) {
+  if (upd.busy) return;
+  const inst = installedVersion();
+  if (!nativeBridge || !inst.code) {
+    // Navigateur (PWA) : le service worker récupère la nouvelle version des fichiers, puis on recharge.
+    if (silent) return;
+    updUi('Mise à jour de la page…');
+    try {
+      const reg = 'serviceWorker' in navigator ? await navigator.serviceWorker.getRegistration() : null;
+      if (reg) await reg.update();
+    } catch { /* hors ligne */ }
+    setTimeout(() => location.reload(), 600);
+    return;
+  }
+  if (!silent) updUi('Recherche d’une mise à jour…', { install: false });
+  upd.busy = true;
+  try {
+    const m = await fetchManifest(S.updateBase || DEFAULT_UPDATE_BASE);
+    upd.manifest = m;
+    const cmp = compareVersion(inst.code, m);
+    if (cmp === 'newer') {
+      upd.downloaded = false;
+      const notes = m.notes ? `\n${m.notes}` : '';
+      if (silent) toast(`Mise à jour ${m.versionName} disponible : Réglages → Vérifier les mises à jour.`, { ms: 7000 });
+      updUi(`Nouvelle version ${m.versionName} disponible (installée : ${inst.name || inst.code}).${notes}`, { install: true });
+    } else if (!silent) {
+      updUi(cmp === 'same' ? `Tu as la dernière version (${inst.name || inst.code}).` : `La version installée (${inst.name || inst.code}) est plus récente que celle publiée.`, { install: false });
+    }
+  } catch (e) {
+    if (!silent) updUi(e.message || 'Mise à jour impossible.', { install: false });
+  } finally {
+    upd.busy = false;
+  }
+}
+
+$('btnUpdCheck').addEventListener('click', () => checkUpdate());
+$('btnUpdInstall').addEventListener('click', () => {
+  if (!upd.manifest || !nativeBridge) return;
+  try {
+    if (upd.downloaded) {
+      nativeBridge.installUpdate();
+    } else {
+      updUi('Téléchargement…', { pct: 0, install: false });
+      nativeBridge.downloadUpdate(apkUrl(S.updateBase || DEFAULT_UPDATE_BASE, upd.manifest), upd.manifest.sha256);
+    }
+  } catch {
+    updUi('Cette version de l’appli ne sait pas se mettre à jour toute seule : installe le nouvel APK à la main.', { install: false });
+  }
+});
+// Événements envoyés par la coquille Android (progression, autorisation, erreur…).
+window.__rcUpdate = (e) => {
+  if (!e) return;
+  if (e.state === 'progress') updUi(`Téléchargement… ${e.pct} %`, { pct: e.pct, install: false });
+  else if (e.state === 'permission') {
+    upd.downloaded = true;
+    updUi('Mise à jour téléchargée. Autorise l’installation depuis Rando Calme dans la fenêtre Android qui vient de s’ouvrir, reviens ici, puis appuie sur « Installer ».', { install: true });
+  } else if (e.state === 'installing') {
+    upd.downloaded = true;
+    updUi('Installation lancée : valide dans la fenêtre Android. L’appli redémarrera ensuite.', { install: true });
+  } else if (e.state === 'error') {
+    upd.downloaded = false;
+    updUi(e.msg || 'Mise à jour impossible.', { install: true });
+  }
+};
+
 $('btnSettings').addEventListener('click', () => {
   $('setBrouter').value = S.brouterUrl || '';
   $('setIgnKey').value = S.ignKey || '';
+  $('setUpdateBase').value = S.updateBase || '';
+  $('setUpdateBase').placeholder = DEFAULT_UPDATE_BASE;
   $('versionInfo').textContent = `Rando Calme · ${APP_VERSION}`;
+  const inst = installedVersion();
+  if (!upd.manifest) updUi(inst.code ? `Version installée : ${inst.name || inst.code}.` : 'Version : navigateur (PWA).', { install: false });
   $('dlgSettings').showModal();
 });
 $('dlgSettings').addEventListener('close', () => {
   if ($('dlgSettings').returnValue === 'save') {
     S.brouterUrl = $('setBrouter').value.trim().replace(/\/+$/, '');
     S.ignKey = $('setIgnKey').value.trim();
+    S.updateBase = $('setUpdateBase').value.trim().replace(/\/+$/, '');
+    upd.manifest = null;
     setScan25(S.ignKey);
     if (!S.ignKey && mapApi.baseKey === 'scan25') {
       mapApi.setBase('topo');
@@ -2152,3 +2247,12 @@ setTimeout(async () => {
     await ensureProfile(profileOpts(surf));
   } catch { /* sans importance : la recherche le refera */ }
 }, 2500);
+
+// Vérification discrète d'une mise à jour de l'APK, au plus toutes les 12 h.
+setTimeout(() => {
+  if (!nativeBridge || navigator.onLine === false) return;
+  const last = Number(localStorage.getItem('rando-calme:updchk') || 0);
+  if (Date.now() - last < 12 * 3600 * 1000) return;
+  localStorage.setItem('rando-calme:updchk', String(Date.now()));
+  checkUpdate({ silent: true });
+}, 9000);

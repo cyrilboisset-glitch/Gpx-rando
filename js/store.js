@@ -10,6 +10,7 @@ export const DEFAULTS = {
   noAsphalt: false, // option : éviter le bitume
   forest: false, // option : privilégier la forêt
   ignKey: '', // clé IGN facultative (SCAN 25)
+  updateBase: '', // dossier des mises à jour (vide = dépôt GitHub par défaut)
   zoneKind: 'circle', // circle | rect
   radiusKm: 8,
   rect: null, // {south, west, north, east}

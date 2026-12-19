@@ -311,6 +311,18 @@
         <input id="setIgnKey" type="text" autocomplete="off" placeholder="clé de la Géoplateforme">
         <small>Ajoute le fond « SCAN 25 » (carte IGN détaillée) au bouton des fonds de carte. Sans clé, le Plan IGN reste disponible.</small>
       </label>
+      <div class="field upd">
+        <span class="upd-title">Mise à jour de l’appli</span>
+        <p class="small" id="updInfo">Version installée : …</p>
+        <div class="upd-bar" id="updBar" hidden><i id="updFill"></i></div>
+        <div class="row gap">
+          <button id="btnUpdCheck" class="btn" type="button">Vérifier les mises à jour</button>
+          <button id="btnUpdInstall" class="btn primary" type="button" hidden>Télécharger et installer</button>
+        </div>
+        <label class="small upd-src">Source des mises à jour
+          <input id="setUpdateBase" type="url" inputmode="url" autocomplete="off" placeholder="https://raw.githubusercontent.com/…/dist">
+        </label>
+      </div>
       <div class="row gap">
         <button id="btnSettingsSave" class="btn primary" value="save">Enregistrer</button>
         <button class="btn" value="cancel">Fermer</button>

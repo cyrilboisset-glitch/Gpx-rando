@@ -339,3 +339,12 @@ body.drawing .toast { top: auto; bottom: 70px; }
 .nact .btn.hl { background: var(--accent); color: #fff; border-color: var(--accent); }
 body.navigating #sheet, body.navigating #hint { display: none; }
 body.navigating .toast { top: auto; bottom: 24px; }
+
+/* Mise à jour de l'appli (Réglages) */
+.upd { display: grid; gap: 8px; padding-top: 4px; }
+.upd-title { font-weight: 700; font-size: 14px; }
+.upd-bar { height: 8px; border-radius: 4px; background: #e3e8e3; overflow: hidden; }
+.upd-bar i { display: block; height: 100%; width: 0; background: #1f6b4a; transition: width .2s; }
+.upd-src { display: grid; gap: 4px; }
+.upd-src input { width: 100%; font-size: 12px; padding: 8px; border: 1px solid #cfd8cf; border-radius: 8px; }
+#updInfo { color: #1f2a24; font-size: 14px; white-space: pre-line; }

@@ -30,6 +30,11 @@ import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
 
 import java.io.File;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.MessageDigest;
+import org.json.JSONObject;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -159,6 +164,54 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------------------------------------------------------------- Mise à jour de l'appli
+    private File updateFile() {
+        File dir = new File(getCacheDir(), "shared");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        return new File(dir, "update.apk");
+    }
+
+    /** Envoie un événement (progression, erreur…) à la page : window.__rcUpdate({state, …}). */
+    private void emitUpdate(final JSONObject o) {
+        runOnUiThread(() -> web.evaluateJavascript("window.__rcUpdate && window.__rcUpdate(" + o + ")", null));
+    }
+
+    private void emitUpdate(String state, String msg, int pct) {
+        try {
+            JSONObject o = new JSONObject().put("state", state).put("pct", pct);
+            if (msg != null) o.put("msg", msg);
+            emitUpdate(o);
+        } catch (Exception ignored) { }
+    }
+
+    /** Lance l'installation de l'APK téléchargé (après autorisation « sources inconnues » si besoin). */
+    private void installDownloaded() {
+        File apk = updateFile();
+        if (!apk.exists()) {
+            emitUpdate("error", "Fichier de mise à jour introuvable : relance le téléchargement.", 0);
+            return;
+        }
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            emitUpdate("permission", null, 100);
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception ignored) { }
+            return;
+        }
+        try {
+            Uri uri = FileProvider.getUriForFile(this, "fr.randocalme.app.files", apk);
+            Intent i = new Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+            emitUpdate("installing", null, 100);
+        } catch (Exception e) {
+            emitUpdate("error", "Installation impossible : " + e.getMessage(), 0);
+        }
+    }
+
     /** Quand l'appli passe en arrière-plan, on garde les minuteries JavaScript actives (la recherche continue). */
     @Override
     protected void onStop() {
@@ -267,6 +320,78 @@ public class MainActivity extends Activity {
                             SearchService.build(MainActivity.this, SearchService.CH_DONE, title, text, false));
                 } catch (Exception ignored) { }
             });
+        }
+
+        @JavascriptInterface
+        public int appVersionCode() {
+            try {
+                return (int) getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode();
+            } catch (Exception e) {
+                return 0;
+            }
+        }
+
+        @JavascriptInterface
+        public String appVersionName() {
+            try {
+                return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        /** Télécharge l'APK de mise à jour (hôtes GitHub uniquement), vérifie son SHA-256, puis lance l'installation. */
+        @JavascriptInterface
+        public void downloadUpdate(final String url, final String sha256) {
+            if (url == null || !(url.startsWith("https://raw.githubusercontent.com/") || url.startsWith("https://github.com/"))) {
+                emitUpdate("error", "Adresse de mise à jour non autorisée.", 0);
+                return;
+            }
+            new Thread(() -> {
+                File out = updateFile();
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(30000);
+                    if (c.getResponseCode() != 200) throw new Exception("serveur : code " + c.getResponseCode());
+                    int len = c.getContentLength();
+                    MessageDigest md = MessageDigest.getInstance("SHA-256");
+                    try (InputStream in = c.getInputStream(); FileOutputStream fo = new FileOutputStream(out)) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        long tot = 0;
+                        int last = -1;
+                        while ((n = in.read(buf)) > 0) {
+                            fo.write(buf, 0, n);
+                            md.update(buf, 0, n);
+                            tot += n;
+                            int pct = len > 0 ? (int) (tot * 100 / len) : 0;
+                            if (pct != last) {
+                                last = pct;
+                                emitUpdate("progress", null, pct);
+                            }
+                        }
+                    }
+                    StringBuilder hex = new StringBuilder();
+                    for (byte b : md.digest()) hex.append(String.format("%02x", b));
+                    if (sha256 != null && !sha256.isEmpty() && !hex.toString().equalsIgnoreCase(sha256)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        out.delete();
+                        throw new Exception("fichier corrompu (empreinte différente)");
+                    }
+                    runOnUiThread(MainActivity.this::installDownloaded);
+                } catch (Exception e) {
+                    //noinspection ResultOfMethodCallIgnored
+                    out.delete();
+                    emitUpdate("error", "Téléchargement impossible : " + e.getMessage(), 0);
+                }
+            }).start();
+        }
+
+        /** Relance l'installation de l'APK déjà téléchargé (après l'autorisation « sources inconnues »). */
+        @JavascriptInterface
+        public void installUpdate() {
+            runOnUiThread(MainActivity.this::installDownloaded);
         }
 
         /** Enregistre le GPX dans le dossier Téléchargements. */
